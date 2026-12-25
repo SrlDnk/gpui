@@ -1569,6 +1569,20 @@ impl WindowInsets {
             left: self.safe_area.left.max(self.ime.left),
         }
     }
+
+    /// The height of `view` below the top of a `keyboard` attached to its bottom edge.
+    ///
+    /// The keyboard can extend past the view, as it does on iOS with a hardware keyboard
+    /// connected. One that ends more than `gap` above the edge floats and covers nothing.
+    pub fn keyboard_height(view: Bounds<Pixels>, keyboard: Bounds<Pixels>, gap: Pixels) -> Pixels {
+        let beside = keyboard.right() <= view.left() || keyboard.left() >= view.right();
+        if beside || keyboard.bottom() < view.bottom() - gap {
+            return Pixels::ZERO;
+        }
+        (view.bottom() - keyboard.top())
+            .max(Pixels::ZERO)
+            .min(view.size.height)
+    }
 }
 
 /// A change in the state of the focused text input.
@@ -3412,6 +3426,15 @@ impl PlatformInputHandler {
             .flatten()
     }
 
+    /// Whether a tap at `position` asks for the on-screen keyboard, because the focused element is
+    /// there and takes text.
+    pub fn accepts_text_at(&mut self, position: Point<Pixels>) -> bool {
+        self.query_accepts_text_input()
+            && self
+                .element_bounds()
+                .is_some_and(|bounds| bounds.contains(&position))
+    }
+
     /// See [`InputHandler::text_length_utf16`].
     pub fn text_length_utf16(&mut self) -> Option<usize> {
         self.cx
@@ -4974,6 +4997,28 @@ mod frame_signal_tests {
 mod tests {
     use super::*;
     use gpui_util::collections::FxHashSet;
+
+    #[test]
+    fn a_keyboard_covers_the_window_only_from_its_bottom_edge() {
+        let area = |left: f32, top: f32, right: f32, bottom: f32| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+        let window = area(100., 100., 500., 700.);
+        for (keyboard, gap, covered) in [
+            (area(0., 450., 800., 700.), 0.5, 250.),
+            (area(200., 450., 300., 900.), 0.5, 250.),
+            (area(0., 450., 800., 676.), 0.5, 0.),
+            (area(0., 450., 800., 676.), 48., 250.),
+            (area(0., 200., 800., 450.), 48., 0.),
+            (area(0., 0., 800., 900.), 48., 600.),
+            (area(0., 700., 800., 900.), 48., 0.),
+            (area(500., 450., 800., 700.), 48., 0.),
+            (area(0., 450., 100., 700.), 48., 0.),
+        ] {
+            let height = WindowInsets::keyboard_height(window, keyboard, px(gap));
+            assert_eq!(height, px(covered), "{keyboard:?} with a gap of {gap}");
+        }
+    }
 
     #[test]
     fn test_refresh_interval_from_hz() {

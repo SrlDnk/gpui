@@ -50,6 +50,7 @@ impl WindowsWindowInner {
         let event = if flags.contains(POINTER_FLAG_CANCELED) {
             touches.cancel(key).map(|(_, event)| event)
         } else if flags.contains(POINTER_FLAG_DOWN) {
+            self.touch_keyboard_later(|window| window.listen_to_touch_keyboard());
             Some(touches.down(key, (), position, time, Instant::now()))
         } else if flags.contains(POINTER_FLAG_UP) {
             tapped = touches.tapped(key, Some(position));
@@ -66,6 +67,9 @@ impl WindowsWindowInner {
         }
         if let Some(event) = event {
             self.dispatch_touch(event);
+        }
+        if tapped {
+            self.touch_keyboard_follows_tap(position);
         }
         Some(0)
     }
@@ -122,8 +126,13 @@ impl WindowsWindowInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{WindowsPlatform, window::tests::inspect_window_on};
-    use gpui::{AsyncWindowContext, TouchPhase, WindowBounds, point, px};
+    use crate::{
+        WindowsPlatform,
+        window::{tests::inspect_window_on, touch_keyboard::tests::Field},
+    };
+    use gpui::{
+        AsyncWindowContext, Bounds, PlatformInputHandler, TouchPhase, WindowBounds, point, px, size,
+    };
     use std::{cell::RefCell, time::Duration};
     use windows::Win32::{
         Foundation::{LPARAM, POINT, WPARAM},
@@ -264,6 +273,53 @@ mod tests {
                     .collect();
                 assert_eq!(events, expected, "message {message:#x} {wparam}");
             }
+        })
+    }
+
+    #[test]
+    fn windows_touch_only_a_tap_on_the_focused_text_field_opens_the_keyboard() -> anyhow::Result<()>
+    {
+        with_window(async |cx, hwnd, inner, _| {
+            inner.state.scale_factor.set(1.);
+            let field = Bounds::new(point(px(100.), px(100.)), size(px(200.), px(40.)));
+            let focus = |focused: bool| {
+                let handler = &inner.state.callbacks.input_handler;
+                handler.take();
+                if focused {
+                    handler.set(PlatformInputHandler::new(
+                        cx.clone(),
+                        Box::new(Field(field)),
+                    ));
+                }
+            };
+            let requests = &inner.state.touch_keyboard.requests;
+            requests.replace(Some(vec![]));
+            let touch = |from: (i32, i32), to: (i32, i32)| {
+                for (flags, (x, y)) in [(POINTER_FLAG_DOWN, from), (POINTER_FLAG_UP, to)] {
+                    let mut sample = sample(1, flags, 0);
+                    sample.ptPixelLocation = POINT { x, y };
+                    inner.follow_touch(hwnd, sample);
+                }
+            };
+            let opened = || {
+                inner.touch_keyboard_follows_frame();
+                requests.replace(Some(vec![])).unwrap()
+            };
+
+            focus(true);
+            touch((120, 110), (122, 111));
+            assert_eq!(opened(), [true], "a tap on the field");
+            touch((120, 300), (120, 300));
+            assert!(opened().is_empty(), "a tap beside the field");
+            touch((120, 110), (120, 180));
+            assert!(opened().is_empty(), "a swipe over the field");
+
+            focus(false);
+            touch((120, 110), (120, 110));
+            assert_eq!(requests.borrow().as_deref(), Some(&[][..]));
+            focus(true);
+            assert_eq!(opened(), [true], "the tap moved the focus to the field");
+            assert!(opened().is_empty(), "only one frame looks for the field");
         })
     }
 

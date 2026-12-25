@@ -4,6 +4,7 @@ pub(crate) mod direct_manipulation;
 mod events;
 mod registry;
 mod touch;
+mod touch_keyboard;
 
 pub(crate) mod cover;
 
@@ -168,6 +169,7 @@ struct WindowsWindowState {
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
     touches: RefCell<Touches<()>>,
+    touch_keyboard: touch_keyboard::TouchKeyboard,
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     minimized_buffer_release: RefCell<Option<Task<()>>>,
@@ -288,6 +290,7 @@ impl WindowsWindowState {
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             touches: RefCell::new(Touches::default()),
+            touch_keyboard: Default::default(),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             minimized_buffer_release: RefCell::new(None),
@@ -1485,6 +1488,19 @@ impl PlatformWindow for WindowsWindow {
         if matches!(change, gpui::TextInputStateChange::FocusLost) {
             self.inner.cancel_ime_composition(self.inner.hwnd);
         }
+        self.inner.touch_keyboard_follows_focus(change);
+    }
+
+    fn insets(&self) -> WindowInsets {
+        self.inner.touch_keyboard_insets()
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.inner.request_touch_keyboard(true);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.inner.request_touch_keyboard(false);
     }
 
     fn prompt(

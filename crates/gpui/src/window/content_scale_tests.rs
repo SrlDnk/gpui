@@ -431,6 +431,8 @@ fn the_input_method_finds_the_caret_of_scaled_content(cx: &mut TestAppContext) {
     assert_eq!(handler.bounds_for_range(3..3), Some(caret(SCALE)));
     let whole = Bounds::new(Point::default(), size(px(800.), px(600.)));
     assert_eq!(handler.element_bounds(), Some(whole));
+    assert!(handler.accepts_text_at(point(px(799.), px(599.))));
+    assert!(!handler.accepts_text_at(point(px(801.), px(599.))));
     assert_eq!(handler.character_index_for_point(scaled(40., 48.)), Some(5));
     assert_eq!(asked.get(), point(px(40.), px(48.)));
 }

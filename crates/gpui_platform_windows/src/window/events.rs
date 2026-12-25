@@ -188,7 +188,11 @@ impl WindowsWindowInner {
             ),
             WM_THEMECHANGED => self.handle_theme_changed_msg(),
             WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle, lparam),
-            WM_PAINT => self.handle_paint_msg(handle),
+            WM_PAINT => {
+                let result = self.handle_paint_msg(handle);
+                self.touch_keyboard_follows_frame();
+                result
+            }
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_ENABLE if wparam.0 == 0 => {

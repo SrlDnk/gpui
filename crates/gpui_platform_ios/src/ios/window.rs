@@ -18,7 +18,7 @@ use gpui::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, px, size,
+    WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, point, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -716,7 +716,12 @@ impl IosWindowState {
             .window
             .convertRect_fromWindow(self.keyboard_frame.get(), None);
         let frame = self.view.convertRect_fromView(frame, None);
-        covered_height(self.view.bounds(), frame) as f32
+        WindowInsets::keyboard_height(
+            logical_bounds(self.view.bounds()),
+            logical_bounds(frame),
+            px(0.5),
+        )
+        .as_f32()
     }
 
     fn set_keyboard_frame(&self, frame: CGRect) {
@@ -821,17 +826,11 @@ impl IosWindowState {
     }
 }
 
-/// The height of `view` below the top of a `keyboard` attached to its bottom edge.
-///
-/// The keyboard can extend past the view, as it does with a hardware keyboard
-/// connected. A floating or split iPad keyboard isn't attached to the edge.
-fn covered_height(view: CGRect, keyboard: CGRect) -> f64 {
-    let (view_max, keyboard_max) = (view.max(), keyboard.max());
-    let beside = keyboard_max.x <= view.origin.x || keyboard.origin.x >= view_max.x;
-    if beside || keyboard_max.y < view_max.y - 0.5 {
-        return 0.;
-    }
-    (view_max.y - keyboard.origin.y).clamp(0., view.size.height)
+fn logical_bounds(rect: CGRect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
+        size(px(rect.size.width as f32), px(rect.size.height as f32)),
+    )
 }
 
 /// Whether UIKit can resolve corner configurations, which arrived in iOS 26.

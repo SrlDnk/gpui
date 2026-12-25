@@ -278,13 +278,8 @@ impl WebWindowInner {
     }
 
     fn pointer_targets_text_input(&self, position: Point<Pixels>) -> bool {
-        self.with_input_handler(|handler| {
-            handler.query_accepts_text_input()
-                && handler
-                    .element_bounds()
-                    .is_some_and(|bounds| bounds.contains(&position))
-        })
-        .unwrap_or(false)
+        self.with_input_handler(|handler| handler.accepts_text_at(position))
+            .unwrap_or(false)
     }
 
     fn register_pointer_up(self: &Rc<Self>) -> EventListenerHandle {
