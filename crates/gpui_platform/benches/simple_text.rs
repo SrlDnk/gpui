@@ -8,11 +8,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{
-    BenchAppContext, Context, FontRun, IntoElement, ParentElement as _, Render, Styled as _,
-    Window, div, font, px, size,
+    BenchAppContext, Context, FontRun, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Window, div, font, px, size,
 };
 
 #[gpui::bench(inputs = ["code", "cyrillic", "latin"], input_name = "text", group = "SimpleText")]
@@ -169,5 +170,48 @@ fn open_chat(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
-gpui::bench_group!(benches, shape_line, shape_lines, open_chat);
+struct EmojiPanel {
+    font_size: f32,
+    emoji: Vec<SharedString>,
+}
+
+impl Render for EmojiPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let emoji = self.emoji.iter().cloned();
+        div()
+            .size_full()
+            .flex()
+            .flex_wrap()
+            .font_family("Segoe UI")
+            .text_size(px(self.font_size))
+            .children(emoji.map(|emoji| div().size(px(40.)).child(emoji)))
+    }
+}
+
+/// Every frame shows emoji in a size in which no frame before it has shown them. Windows keeps
+/// pictures of glyphs even after a program has ended, so each run starts with another size.
+#[gpui::bench(inputs = [72], input_name = "emoji")]
+fn open_emoji_panel(count: &usize, cx: &mut BenchAppContext) {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let font_size = 28. + time.subsec_micros() as f32 / 1e6;
+    let emoji = ('\u{1f600}'..='\u{1f64f}').take(*count);
+    let emoji = emoji.map(|emoji| emoji.to_string().into()).collect();
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(360.), px(400.)));
+    let panel =
+        window.update(|window, cx| window.replace_root(cx, |_, _| EmojiPanel { font_size, emoji }));
+    cx.run_until_idle();
+    cx.bench_renderer(panel, |panel, _, cx| {
+        panel.font_size += 1. / 1024.;
+        cx.notify();
+    });
+}
+
+gpui::bench_group!(
+    benches,
+    shape_line,
+    shape_lines,
+    open_chat,
+    open_emoji_panel
+);
 gpui::bench_main!(benches);

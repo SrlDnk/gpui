@@ -143,6 +143,8 @@ pub(super) struct PlainTextScratch {
     placed: Vec<PlacedGlyph>,
     after: Vec<PlacedGlyph>,
     index_converter: StringIndexConverter,
+    /// Whether a line has text other than words that the font knows.
+    pub(super) has_new_text: bool,
 }
 
 impl PlainTextScratch {
@@ -152,6 +154,7 @@ impl PlainTextScratch {
         font_size: f32,
         range: Range<usize>,
     ) -> Option<()> {
+        self.has_new_text = true;
         let count = range.len();
         self.design_advances.resize(count, 0);
         let mut metrics = DWRITE_FONT_METRICS1::default();
@@ -196,6 +199,7 @@ impl PlainTextScratch {
         self.after.clear();
         // Another thread can lay out text in this font. Shaping takes less time than waiting.
         let Some(mut words) = font.shaped_words.try_lock() else {
+            self.has_new_text = true;
             return self.shape_glyphs(components, font, font_size, script, range, 0);
         };
         let text = &self.text[range.clone()];
@@ -203,6 +207,7 @@ impl PlainTextScratch {
         if part.is_empty() {
             return Some(());
         }
+        self.has_new_text = true;
         let first = self.placed.len();
         let part_of_line = range.start + part.start..range.start + part.end;
         self.shape_glyphs(
@@ -336,11 +341,16 @@ impl DirectWriteState {
                     .load(Ordering::Relaxed)
             })
         {
+            scratch.has_new_text = true;
             return None;
         }
         let layout = self.layout_plain_text_with(components, scratch, text, font_size, font_runs);
+        scratch.has_new_text |= layout.is_none();
         if scratch.text.capacity() > MAX_KEPT_SCRATCH {
-            *scratch = PlainTextScratch::default();
+            *scratch = PlainTextScratch {
+                has_new_text: scratch.has_new_text,
+                ..Default::default()
+            };
         }
         layout
     }

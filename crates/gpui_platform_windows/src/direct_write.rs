@@ -1,4 +1,5 @@
 mod fallback_fonts;
+mod glyph_batches;
 mod plain_text;
 mod shaped_words;
 mod simple_text;
@@ -44,6 +45,7 @@ use windows_numerics::Vector2;
 use gpui::*;
 
 use fallback_fonts::FallbackFonts;
+use glyph_batches::GlyphBatches;
 use plain_text::{PlainTextAnalyzer, PlainTextScratch};
 use shaped_words::ShapedWords;
 
@@ -159,6 +161,7 @@ struct DirectWriteState {
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
     measured: Mutex<Option<MeasuredGlyph>>,
+    glyph_batches: Mutex<GlyphBatches>,
     fallback_fonts: FallbackFonts,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -232,6 +235,7 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
                 measured: Mutex::new(None),
+                glyph_batches: Mutex::default(),
                 fallback_fonts: FallbackFonts::default(),
                 missing_glyph_sink: None,
             }),
@@ -335,6 +339,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
         let mut scratch = LINE_SCRATCH.take();
+        scratch.plain_text.has_new_text = false;
         let mut state = self.state.read();
         let mut layout = state
             .layout_line(&self.components, &mut scratch, text, font_size, runs)
@@ -347,10 +352,17 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             writer.cache_served_fonts(first_served, &mut scratch.served_fonts, &mut layout);
             state = RwLockWriteGuard::downgrade(writer);
         }
+        let has_new_text = scratch.plain_text.has_new_text;
         if scratch.text.capacity() <= MAX_KEPT_SCRATCH {
             LINE_SCRATCH.set(scratch);
         }
         state.report_missing_glyphs(text, runs, &layout);
+        if has_new_text
+            // Threads that lay out lines at the same time don't wait for each other.
+            && let Some(mut batches) = state.glyph_batches.try_lock()
+        {
+            batches.add_line(&layout);
+        }
         layout
     }
 
@@ -1374,19 +1386,19 @@ impl DirectWriteState {
     fn with_glyph_run<R>(
         &self,
         params: &RenderGlyphParams,
+        glyph_ids: &[u16],
         f: impl FnOnce(&DWRITE_GLYPH_RUN, Vector2) -> R,
     ) -> R {
         let font = &self.fonts[params.font_id.0];
-        let glyph_id = [params.glyph_id.0 as u16];
-        let advance = [0.0];
-        let offset = [DWRITE_GLYPH_OFFSET::default()];
+        // All glyphs are at the origin.
+        let advances: SmallVec<[f32; 1]> = SmallVec::from_elem(0.0, glyph_ids.len());
         let glyph_run = DWRITE_GLYPH_RUN {
             fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&***font.font_face) })),
             fontEmSize: params.font_size.as_f32() * params.scale_factor,
-            glyphCount: 1,
-            glyphIndices: glyph_id.as_ptr(),
-            glyphAdvances: advance.as_ptr(),
-            glyphOffsets: offset.as_ptr(),
+            glyphCount: glyph_ids.len() as u32,
+            glyphIndices: glyph_ids.as_ptr(),
+            glyphAdvances: advances.as_ptr(),
+            glyphOffsets: ptr::null(),
             isSideways: BOOL(0),
             bidiLevel: 0,
         };
@@ -1426,10 +1438,50 @@ impl DirectWriteState {
         Ok((rendering_mode, grid_fit_mode))
     }
 
+    /// Lets Windows rasterize the glyph of `params`, and the new glyphs that were laid out after
+    /// it, in one run. It keeps the pictures for the requests that follow. Returns the run if
+    /// there is more than one picture.
+    fn rasterize_batch(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+    ) -> Result<Option<IDWriteGlyphRunAnalysis>> {
+        let batch = self.glyph_batches.lock().take(params);
+        let mut glyph_ids = Vec::with_capacity(batch.len());
+        let mut params = params.clone();
+        for glyph_id in batch {
+            if !params.is_emoji {
+                glyph_ids.push(glyph_id.0 as u16);
+                continue;
+            }
+            params.glyph_id = glyph_id;
+            self.for_each_color_layer(components, &params, |layer| {
+                let DWRITE_GLYPH_RUN {
+                    glyphIndices: glyphs,
+                    glyphCount: count,
+                    ..
+                } = layer.glyphRun;
+                // SAFETY: DirectWrite returned as many glyphs as it says.
+                glyph_ids.extend_from_slice(unsafe {
+                    slice_from_nullable(glyphs, count as usize, "a color layer has no glyphs")?
+                });
+                Ok(())
+            })?;
+        }
+        if glyph_ids.len() < 2 {
+            return Ok(None);
+        }
+        // `color_layers` doesn't ask for subpixels either.
+        params.subpixel_rendering &= !params.is_emoji;
+        self.glyph_analysis(components, &params, &glyph_ids)
+            .map(Some)
+    }
+
     fn glyph_analysis(
         &self,
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
+        glyph_ids: &[u16],
     ) -> Result<IDWriteGlyphRunAnalysis> {
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
         let antialias_mode = if params.subpixel_rendering {
@@ -1437,7 +1489,7 @@ impl DirectWriteState {
         } else {
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
         };
-        self.with_glyph_run(params, |glyph_run, origin| unsafe {
+        self.with_glyph_run(params, glyph_ids, |glyph_run, origin| unsafe {
             Ok(components.factory.CreateGlyphRunAnalysis(
                 glyph_run,
                 None,
@@ -1457,7 +1509,52 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
     ) -> Result<Vec<ColorLayer>> {
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
-        self.with_glyph_run(params, |glyph_run, origin| {
+        let mut layers = Vec::new();
+        self.for_each_color_layer(components, params, |layer| {
+            let analysis = unsafe {
+                components.factory.CreateGlyphRunAnalysis(
+                    &layer.glyphRun,
+                    None,
+                    rendering_mode,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    grid_fit_mode,
+                    DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    layer.baselineOriginX,
+                    layer.baselineOriginY,
+                )?
+            };
+            // A layer in the text color has no `runColor`, and color glyphs are
+            // rasterized without a text color.
+            let color = if u32::from(layer.paletteIndex) == DWRITE_NO_PALETTE_INDEX {
+                Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                }
+            } else {
+                Rgba {
+                    r: layer.runColor.r,
+                    g: layer.runColor.g,
+                    b: layer.runColor.b,
+                    a: layer.runColor.a,
+                }
+            };
+            layers.push(ColorLayer { color, analysis });
+            Ok(())
+        })?;
+        Ok(layers)
+    }
+
+    /// Calls `f` with each layer of a color glyph. A glyph without colors has none.
+    fn for_each_color_layer(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+        mut f: impl FnMut(&DWRITE_COLOR_GLYPH_RUN) -> Result<()>,
+    ) -> Result<()> {
+        let glyph_ids = [params.glyph_id.0 as u16];
+        self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
             // todo: support formats other than COLR
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
@@ -1471,50 +1568,18 @@ impl DirectWriteState {
                 )
             } {
                 Ok(color_runs) => color_runs,
-                Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(Vec::new()),
+                Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
-            let mut layers = Vec::new();
             while unsafe { color_runs.MoveNext() }?.as_bool() {
                 let color_run = unsafe { &*color_runs.GetCurrentRun()? };
                 let image_format =
                     color_run.glyphImageFormat & !DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE;
-                if image_format != DWRITE_GLYPH_IMAGE_FORMATS_COLR {
-                    continue;
+                if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR {
+                    f(&color_run.Base)?;
                 }
-                let analysis = unsafe {
-                    components.factory.CreateGlyphRunAnalysis(
-                        &color_run.Base.glyphRun,
-                        None,
-                        rendering_mode,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                        grid_fit_mode,
-                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                        color_run.Base.baselineOriginX,
-                        color_run.Base.baselineOriginY,
-                    )?
-                };
-                // A layer in the text color has no `runColor`, and color glyphs are
-                // rasterized without a text color.
-                let color = if u32::from(color_run.Base.paletteIndex) == DWRITE_NO_PALETTE_INDEX {
-                    Rgba {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }
-                } else {
-                    let color = color_run.Base.runColor;
-                    Rgba {
-                        r: color.r,
-                        g: color.g,
-                        b: color.b,
-                        a: color.a,
-                    }
-                };
-                layers.push(ColorLayer { color, analysis });
             }
-            Ok(layers)
+            Ok(())
         })
     }
 
@@ -1523,6 +1588,10 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
+        // Every picture is asked for again below, which reports its errors.
+        if let Err(error) = self.rasterize_batch(components, params) {
+            log::debug!("Failed to rasterize glyphs together: {error:#}");
+        }
         let color_layers = if params.is_emoji {
             self.color_layers(components, params)
                 .context("Failed to measure color glyph layers")
@@ -1531,8 +1600,9 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
+        let glyph_ids = [params.glyph_id.0 as u16];
         let monochrome = if color_layers.is_empty() {
-            Some(self.glyph_analysis(components, params)?)
+            Some(self.glyph_analysis(components, params, &glyph_ids)?)
         } else {
             None
         };
@@ -1599,6 +1669,7 @@ impl DirectWriteState {
             slot.take_if(|entry| entry.params == *params && entry.bounds == glyph_bounds)
         });
         let analysis = measured.map(|entry| entry.analysis);
+        let glyph_ids = [params.glyph_id.0 as u16];
         if params.is_emoji {
             let layers = match analysis {
                 Some(GlyphAnalysis::Color(layers)) => layers,
@@ -1609,7 +1680,7 @@ impl DirectWriteState {
             {
                 return Ok((glyph_bounds.size, bitmap));
             }
-            let analysis = self.glyph_analysis(components, params)?;
+            let analysis = self.glyph_analysis(components, params, &glyph_ids)?;
             let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
             let pixels = mask
                 .into_iter()
@@ -1619,7 +1690,7 @@ impl DirectWriteState {
         }
         let analysis = match analysis {
             Some(GlyphAnalysis::Monochrome(analysis)) => analysis,
-            _ => self.glyph_analysis(components, params)?,
+            _ => self.glyph_analysis(components, params, &glyph_ids)?,
         };
         let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
         Ok((glyph_bounds.size, mask))
@@ -3163,6 +3234,8 @@ fn is_line_separator(character: char) -> bool {
     )
 }
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod font_bounds_tests;
 #[cfg(test)]
