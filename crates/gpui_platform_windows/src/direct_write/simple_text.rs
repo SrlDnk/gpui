@@ -13,8 +13,16 @@ impl DirectWriteState {
     /// Whether DirectWrite shapes a line the same without the typographies of its fonts.
     ///
     /// The whole line decides, because punctuation takes the script of the text around it.
-    pub(super) fn needs_no_typography(&self, text: &str, font_runs: &[FontRun]) -> bool {
-        text.chars().all(is_simple)
+    ///
+    /// `emoji_need_none` tells whether that is known for the fonts of its emoji.
+    pub(super) fn needs_no_typography(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        emoji_need_none: bool,
+    ) -> bool {
+        text.chars()
+            .all(|character| is_simple(character) || emoji_need_none && is_in_emoji(character))
             && font_runs
                 .iter()
                 .all(|run| self.simple_text_needs_no_typography(run.font_id))
@@ -32,7 +40,7 @@ impl DirectWriteState {
 }
 
 /// Whether the typography of a font has only the features every font gets.
-fn has_default_features(font: &FontInfo) -> bool {
+pub(super) fn has_default_features(font: &FontInfo) -> bool {
     // SAFETY: The typography is a live COM object and the index is below its feature count.
     unsafe {
         let count = font.features.GetFontFeatureCount();
@@ -55,7 +63,7 @@ fn has_default_features(font: &FontInfo) -> bool {
 ///
 /// It also keeps the advances of letters that a font's `GDEF` table calls marks, such as `Ɓ` in
 /// Courier New. A typography removes them, so that the next letter overlaps.
-fn is_simple(character: char) -> bool {
+pub(super) fn is_simple(character: char) -> bool {
     matches!(
         character,
         '\0'..='\u{58F}' // Latin, Greek, Cyrillic and Armenian
@@ -64,6 +72,16 @@ fn is_simple(character: char) -> bool {
             | '\u{3190}'..='\u{31FF}' // CJK strokes and kana extensions
             | '\u{3300}'..='\u{9FFF}' // CJK ideographs
             | '\u{FF00}'..='\u{FF9F}' // Fullwidth Latin and halfwidth kana
+    )
+}
+
+/// Whether a character that isn't simple is only used in emoji.
+fn is_in_emoji(character: char) -> bool {
+    matches!(
+        character,
+        '\u{FE0E}' | '\u{FE0F}' // Presentation selectors
+            | '\u{1F000}'..='\u{1FAFF}'
+            | '\u{E0020}'..='\u{E007F}' // Tags of regional flags
     )
 }
 
@@ -87,10 +105,22 @@ const UNAPPLIED_FEATURES: [([u8; 4], &[[u8; 4]]); 2] = [
 
 /// Whether a face has any [`UNAPPLIED_FEATURES`]. A table that can't be read counts as having
 /// them.
-fn has_unapplied_features(font_face: &IDWriteFontFace3) -> bool {
+pub(super) fn has_unapplied_features(font_face: &IDWriteFontFace3) -> bool {
     UNAPPLIED_FEATURES.into_iter().any(|(tag, unapplied)| {
         with_table(font_face, tag, |table| {
-            table.is_none_or(|table| table_has_features(table, unapplied).unwrap_or(true))
+            table.is_none_or(|table| table_has_features(table, unapplied, true).unwrap_or(true))
+        })
+        .unwrap_or(false)
+    })
+}
+
+/// Whether a face has a feature that some text gets by default, or a table that can't be read.
+/// Without one, a typography with the default features changes nothing in any script.
+pub(super) fn has_default_features_in_any_script(font_face: &IDWriteFontFace3) -> bool {
+    let features = UNAPPLIED_FEATURES.map(|(_, features)| features).concat();
+    [*b"GSUB", *b"GPOS"].into_iter().any(|tag| {
+        with_table(font_face, tag, |table| {
+            table.is_none_or(|table| table_has_features(table, &features, false).unwrap_or(true))
         })
         .unwrap_or(false)
     })
@@ -134,12 +164,12 @@ fn with_table<R>(
     Some(value)
 }
 
-/// Whether a `GSUB` or `GPOS` table has one of `wanted` or a required feature in a script other
-/// than Arabic, or `None` if the table is malformed.
+/// Whether a `GSUB` or `GPOS` table has one of `wanted` or a required feature in a script, or
+/// `None` if the table is malformed.
 ///
-/// Arabic is left out because its text always gets the typography. Segoe UI, Arial and other
-/// fonts of Windows have `rclt` only there.
-fn table_has_features(table: &[u8], wanted: &[[u8; 4]]) -> Option<bool> {
+/// `except_arabic` leaves Arabic out, whose text always gets the typography. Segoe UI, Arial and
+/// other fonts of Windows have `rclt` only there.
+fn table_has_features(table: &[u8], wanted: &[[u8; 4]], except_arabic: bool) -> Option<bool> {
     const NO_REQUIRED_FEATURE: usize = 0xFFFF;
 
     // The largest tables take 2,000 reads. Overlapping records could take billions.
@@ -155,7 +185,7 @@ fn table_has_features(table: &[u8], wanted: &[[u8; 4]]) -> Option<bool> {
     let features = read(6).filter(|&offset| offset != 0)?;
     for script_index in 0..read(scripts)? {
         let record = scripts + 2 + 6 * script_index;
-        if tag(record)? == b"arab" {
+        if except_arabic && tag(record)? == b"arab" {
             continue;
         }
         let script = scripts + read(record + 4)?;
@@ -265,12 +295,12 @@ mod tests {
         let state = fonts.state.read();
         with_table(&state.fonts[font_id.0].font_face, *b"GSUB", |table| {
             let table = table.unwrap();
-            assert_eq!(table_has_features(table, &[*b"zero"]), Some(true));
-            assert_eq!(table_has_features(table, &[*b"rclt"]), Some(false));
+            assert_eq!(table_has_features(table, &[*b"zero"], true), Some(true));
+            assert_eq!(table_has_features(table, &[*b"rclt"], true), Some(false));
             let feature_list = usize::from(u16::from_be_bytes([table[6], table[7]]));
             for len in 0..feature_list {
                 let table = &table[..len];
-                assert_eq!(table_has_features(table, &[*b"rclt"]), None, "{len}");
+                assert_eq!(table_has_features(table, &[*b"rclt"], true), None, "{len}");
             }
         })
         .unwrap();

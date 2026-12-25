@@ -53,6 +53,7 @@ unicode-segmentation.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 windows = { workspace = true, features = [
     "Data_Xml_Dom",
+    "System_UserProfile",
     "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_System_SystemServices",

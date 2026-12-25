@@ -1,3 +1,4 @@
+mod fallback_fonts;
 mod plain_text;
 mod simple_text;
 
@@ -41,6 +42,7 @@ use windows_numerics::Vector2;
 
 use gpui::*;
 
+use fallback_fonts::FallbackFonts;
 use plain_text::{PlainTextAnalyzer, PlainTextScratch};
 
 pub(crate) struct FontRenderingParams {
@@ -154,6 +156,7 @@ struct DirectWriteState {
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
     measured: Mutex<Option<MeasuredGlyph>>,
+    fallback_fonts: FallbackFonts,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -226,6 +229,7 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
                 measured: Mutex::new(None),
+                fallback_fonts: FallbackFonts::default(),
                 missing_glyph_sink: None,
             }),
         })
@@ -396,9 +400,10 @@ impl DirectWriteState {
         let base = self.fonts.get(font_id.0)?;
         let text = SmallVec::from_slice(character.encode_utf16(&mut [0; 2]));
         let len = text.len() as u32;
+        let han_forms = self.han_forms(components, character.encode_utf8(&mut [0; 4]));
         let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
             text,
-            locale: components.locale.clone(),
+            locale: self.han_locale(components, han_forms).clone(),
         }
         .into();
         let map = |fallback: &IDWriteFontFallback| {
@@ -958,7 +963,9 @@ impl DirectWriteState {
         // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
         // and P3). Callers pass one paragraph at a time.
         let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
-        let needs_typography = right_to_left || !self.needs_no_typography(text, font_runs);
+        let named = self.name_fallback_fonts(components, text, font_runs);
+        let needs_typography = right_to_left
+            || !self.needs_no_typography(text, font_runs, named.emoji_need_no_typography);
         unsafe {
             scratch.text.clear();
             scratch.text.extend(text.encode_utf16());
@@ -1091,6 +1098,13 @@ impl DirectWriteState {
             if !runs_share_fallbacks {
                 self.set_fallback_fonts(components, &text_layout, text, text_wide, font_runs)?;
             }
+            named.set_fonts(&text_layout)?;
+            // A right-to-left line already has a width, measured with the typography.
+            if needs_typography && !right_to_left {
+                for range in named.without_typography(text_wide) {
+                    text_layout.SetTypography(None, range)?;
+                }
+            }
 
             scratch.index_converter.reset(text);
             let (mut width, mut runs) = self.draw_text_layout(
@@ -1100,7 +1114,7 @@ impl DirectWriteState {
                 right_to_left,
                 &requested_fonts,
             )?;
-            if text.contains(starts_or_requests_emoji) {
+            if !named.emoji_are_in_color && text.contains(starts_or_requests_emoji) {
                 let monochrome_emoji = monochrome_emoji(
                     text,
                     &runs,

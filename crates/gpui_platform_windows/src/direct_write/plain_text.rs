@@ -282,7 +282,7 @@ impl DirectWriteState {
             script(character)?;
             scratch.text.push(character as u16);
         }
-        if !self.needs_no_typography(text, font_runs) {
+        if !self.needs_no_typography(text, font_runs, false) {
             return None;
         }
         scratch.index_converter.reset(text);
