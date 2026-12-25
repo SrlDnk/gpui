@@ -16,7 +16,7 @@ use gpui::{
     Styled as _, Window, div, font, px, size,
 };
 
-#[gpui::bench(inputs = ["code", "cyrillic", "latin"], input_name = "text", group = "SimpleText")]
+#[gpui::bench(inputs = ["code", "cyrillic", "latin", "emoji"], input_name = "text", group = "SimpleText")]
 fn shape_line(case: &&str, cx: &mut BenchAppContext) {
     let (family, text) = match *case {
         "code" => (
@@ -30,6 +30,10 @@ fn shape_line(case: &&str, cx: &mut BenchAppContext) {
         "latin" => (
             "Segoe UI",
             "The quick brown fox jumps over the lazy dog and then goes home to sleep",
+        ),
+        "emoji" => (
+            "Segoe UI",
+            "Съешь ещё этих мягких 🥐 булок да выпей же чаю, пожалуйста, друг мой 😀",
         ),
         _ => unreachable!(),
     };

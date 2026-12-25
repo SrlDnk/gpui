@@ -11,8 +11,10 @@ use windows::{
 };
 
 use super::{
-    DirectWriteComponents, DirectWriteState, FontInfo, StringIndexConverter,
-    glyph_utf16_start_indices, shaped_words::ShapedText,
+    DirectWriteComponents, DirectWriteState, FontInfo, LineScratch, StringIndexConverter,
+    glyph_utf16_start_indices,
+    plain_emoji::{EmojiGlyph, EmojiRanges, emoji_in_plain_text},
+    shaped_words::ShapedText,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +48,10 @@ fn script(character: char) -> Option<Script> {
         | '№' => Some(Script::Common),
         _ => None,
     }
+}
+
+pub(super) fn is_plain(character: char) -> bool {
+    script(character).is_some()
 }
 
 pub(super) struct PlainTextAnalyzer {
@@ -347,18 +353,85 @@ impl PlainTextScratch {
     }
 }
 
+/// A part of a line in one style.
 struct StyledRun {
     font_id: FontId,
     range: Range<usize>,
     size: f32,
-    simple: bool,
+    glyphs: Glyphs,
+}
+
+enum Glyphs {
+    /// Each character has the glyph that the font maps it to.
+    Nominal,
+    Shaped,
+    Emoji {
+        /// Emoji in one font, as a range of [`LineEmoji`].
+        emoji: Range<usize>,
+        /// Whether each of them is a single UTF-16 unit, such as `⭐`. DirectWrite doesn't shape
+        /// such text.
+        nominal: bool,
+    },
+}
+
+/// An emoji of a line and its first UTF-16 unit.
+type LineEmoji = SmallVec<[(EmojiGlyph, usize); 4]>;
+
+/// Adds a part of a line that has no emoji and starts at a UTF-16 unit. Returns its end.
+fn push_plain(
+    styled: &mut SmallVec<[StyledRun; 8]>,
+    font_id: FontId,
+    size: f32,
+    start: usize,
+    text: &str,
+) -> usize {
+    let end = start + text.chars().count();
+    if end > start {
+        styled.push(StyledRun {
+            font_id,
+            range: start..end,
+            size,
+            glyphs: Glyphs::Shaped,
+        });
+    }
+    end
+}
+
+/// Adds the emoji of a line with this index.
+fn push_emoji(
+    styled: &mut SmallVec<[StyledRun; 8]>,
+    font_id: FontId,
+    size: f32,
+    range: Range<usize>,
+    index: usize,
+) {
+    let is_nominal = range.len() == 1;
+    // The parts of a line in different styles that touch have different sizes.
+    if let Some(last) = styled.last_mut()
+        && let Glyphs::Emoji { emoji, nominal } = &mut last.glyphs
+        && (last.font_id, last.size) == (font_id, size)
+    {
+        last.range.end = range.end;
+        emoji.end += 1;
+        *nominal &= is_nominal;
+        return;
+    }
+    styled.push(StyledRun {
+        font_id,
+        range,
+        size,
+        glyphs: Glyphs::Emoji {
+            emoji: index..index + 1,
+            nominal: is_nominal,
+        },
+    });
 }
 
 impl DirectWriteState {
     pub(super) fn layout_plain_text(
         &self,
         components: &DirectWriteComponents,
-        scratch: &mut PlainTextScratch,
+        scratch: &mut LineScratch,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
@@ -370,10 +443,11 @@ impl DirectWriteState {
                     .load(Ordering::Relaxed)
             })
         {
-            scratch.has_new_text = true;
+            scratch.plain_text.has_new_text = true;
             return None;
         }
         let layout = self.layout_plain_text_with(components, scratch, text, font_size, font_runs);
+        let scratch = &mut scratch.plain_text;
         scratch.has_new_text |= layout.is_none();
         if scratch.text.capacity() > MAX_KEPT_SCRATCH {
             *scratch = PlainTextScratch {
@@ -387,54 +461,82 @@ impl DirectWriteState {
     fn layout_plain_text_with(
         &self,
         components: &DirectWriteComponents,
-        scratch: &mut PlainTextScratch,
+        scratch: &mut LineScratch,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Option<LineLayout> {
-        scratch.text.clear();
+        let units = &mut scratch.plain_text.text;
+        units.clear();
+        let mut emoji_ranges = EmojiRanges::new();
         for character in text.chars() {
-            script(character)?;
-            scratch.text.push(character as u16);
+            if script(character).is_none() {
+                emoji_ranges = emoji_in_plain_text(text)?;
+                units.clear();
+                units.extend(text.encode_utf16());
+                break;
+            }
+            units.push(character as u16);
         }
-        if !self.needs_no_typography(text, font_runs, false) {
+        if !self.needs_no_typography(text, font_runs, !emoji_ranges.is_empty()) {
             return None;
         }
-        scratch.index_converter.reset(text);
-        scratch.glyphs.clear();
-        scratch.glyphs.resize(scratch.text.len(), 0);
-        let trailing = text.trim_end_matches([' ', '\u{A0}']).chars().count();
-
         let mut styled = SmallVec::<[StyledRun; 8]>::new();
         let mut size = font_size.as_f32();
         let mut next_size = size.next_up();
         let mut utf8_start = 0;
         let mut start = 0;
+        let mut emoji = LineEmoji::new();
         for (index, run) in font_runs.iter().enumerate() {
             if run.len == 0 && index > 0 {
                 continue;
             }
-            let run_text = text.get(utf8_start..utf8_start + run.len)?;
-            utf8_start += run.len;
-            let end = start + run_text.chars().count();
             if index > 0 {
                 mem::swap(&mut size, &mut next_size);
             }
-            if end > start {
-                let simple = components.plain_text.nominal_glyphs(
-                    &scratch.text[start..end],
-                    &self.fonts[run.font_id.0],
-                    &mut scratch.glyphs[start..end],
-                )?;
-                styled.push(StyledRun {
-                    font_id: run.font_id,
-                    range: start..end,
-                    size,
-                    simple,
-                });
+            let font_id = run.font_id;
+            let utf8_end = utf8_start + run.len;
+            while let Some(range) = emoji_ranges.get(emoji.len())
+                && range.start < utf8_end
+            {
+                let cluster = &text[range.clone()];
+                let glyph = self.emoji_glyph(components, scratch, cluster, size, font_id)?;
+                let plain = utf8_start..range.start;
+                start = push_plain(&mut styled, font_id, size, start, &text[plain]);
+                let end = start + cluster.encode_utf16().count();
+                push_emoji(&mut styled, glyph.font_id, size, start..end, emoji.len());
+                emoji.push((glyph, start));
+                start = end;
+                utf8_start = range.end;
             }
-            start = end;
+            start = push_plain(
+                &mut styled,
+                font_id,
+                size,
+                start,
+                // Nothing, if the last emoji goes on in the next style.
+                text.get(utf8_start..utf8_end)?,
+            );
+            utf8_start = utf8_end;
         }
+        let scratch = &mut scratch.plain_text;
+        scratch.index_converter.reset(text);
+        scratch.glyphs.clear();
+        scratch.glyphs.resize(scratch.text.len(), 0);
+        for run in &mut styled {
+            if matches!(run.glyphs, Glyphs::Shaped)
+                && components.plain_text.nominal_glyphs(
+                    &scratch.text[run.range.clone()],
+                    &self.fonts[run.font_id.0],
+                    &mut scratch.glyphs[run.range.clone()],
+                )?
+            {
+                run.glyphs = Glyphs::Nominal;
+            }
+        }
+        let spaces = [' ', '\u{A0}'].map(|space| space as u16);
+        let last = scratch.text.iter().rposition(|unit| !spaces.contains(unit));
+        let trailing = last.map_or(0, |last| last + 1);
 
         let mut scripts = SmallVec::<[(usize, Script); 8]>::new();
         let mut analyzed_end = 0;
@@ -445,13 +547,39 @@ impl DirectWriteState {
             let font_id = run.font_id;
             let font = &self.fonts[font_id.0];
             let mut start = run.range.start;
-            if !run.simple && start >= analyzed_end {
-                let shaped = styled[index..].iter().take_while(|run| !run.simple);
+            if let Glyphs::Emoji { emoji: run, .. } = &run.glyphs {
+                let mut advance = 0.0;
+                let glyphs = emoji[run.clone()].iter().map(|(glyph, start)| {
+                    let x = origin + advance + glyph.offset.x.as_f32();
+                    advance += glyph.advance;
+                    ShapedGlyph {
+                        id: glyph.id,
+                        position: point(px(x), glyph.offset.y),
+                        index: scratch.index_converter.utf8_ix_for_utf16_ix(*start),
+                        is_emoji: true,
+                    }
+                });
+                let glyphs = glyphs.collect();
+                origin += advance;
+                width = width.max(origin);
+                runs.push(ShapedRun { font_id, glyphs });
+                continue;
+            }
+            let is_shaped = |run: &StyledRun| matches!(run.glyphs, Glyphs::Shaped);
+            if is_shaped(run) && start >= analyzed_end {
+                // Punctuation after an emoji that DirectWrite shapes takes the script of the text
+                // before the emoji.
+                let shaped = styled[index..].iter().take_while(|run| match run.glyphs {
+                    Glyphs::Nominal => false,
+                    Glyphs::Shaped => true,
+                    Glyphs::Emoji { nominal, .. } => !nominal,
+                });
                 analyzed_end = shaped.last()?.range.end;
                 scripts.clear();
                 for (offset, &unit) in scratch.text[start..analyzed_end].iter().enumerate() {
-                    let script = script(char::from_u32(u32::from(unit))?)?;
-                    if script != Script::Common
+                    let script = char::from_u32(u32::from(unit)).and_then(script);
+                    if let Some(script) = script
+                        && script != Script::Common
                         && scripts
                             .last()
                             .is_none_or(|(_, previous)| *previous != script)
@@ -462,7 +590,7 @@ impl DirectWriteState {
             }
             while start < run.range.end {
                 let mut end = run.range.end;
-                if run.simple {
+                if !is_shaped(run) {
                     scratch.place_nominal_glyphs(font, run.size, start..end)?;
                 } else {
                     let next = scripts.partition_point(|(at, _)| *at <= start).max(1);
@@ -530,7 +658,7 @@ mod tests {
     use anyhow::Result;
     use gpui::{Font, FontId, FontRun, FontWeight, LineLayout, PlatformTextSystem, px};
 
-    use super::{super::DirectWriteTextSystem, PlainTextScratch};
+    use super::{super::DirectWriteTextSystem, LineScratch};
 
     fn text_system() -> Result<(DirectWriteTextSystem, Vec<FontId>)> {
         let fonts = DirectWriteTextSystem::new()?;
@@ -561,7 +689,7 @@ mod tests {
         }
         let expected = fonts.layout_line(text, px(font_size), font_runs);
         let state = fonts.state.read();
-        let mut scratch = PlainTextScratch::default();
+        let mut scratch = LineScratch::default();
         let plain = state.layout_plain_text(
             &fonts.components,
             &mut scratch,
@@ -619,7 +747,7 @@ mod tests {
             "Да, To me ТУ ГА да The ГА ТУ",
             "ТУ ГА: да ТУ  ГА",
         ];
-        let mut scratch = PlainTextScratch::default();
+        let mut scratch = LineScratch::default();
         for round in 0..4 {
             for font_id in &font_ids {
                 for font_size in [14.0, 11.5] {
@@ -708,7 +836,8 @@ mod tests {
             "שלום",
             "سلام",
             "日本",
-            "ok 👋",
+            "ok 1\u{fe0f}\u{20e3}",
+            "ok →",
         ] {
             let len = text.len();
             let font_id = font_ids[0];

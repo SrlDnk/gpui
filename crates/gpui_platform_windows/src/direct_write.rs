@@ -1,5 +1,6 @@
 mod fallback_fonts;
 mod glyph_batches;
+mod plain_emoji;
 mod plain_text;
 mod shaped_words;
 mod shaping_locale;
@@ -47,6 +48,7 @@ use gpui::*;
 
 use fallback_fonts::FallbackFonts;
 use glyph_batches::GlyphBatches;
+use plain_emoji::KnownEmoji;
 use plain_text::{PlainTextAnalyzer, PlainTextScratch};
 use shaped_words::ShapedWords;
 
@@ -108,6 +110,7 @@ struct FontInfo {
     language_drops_features: OnceLock<bool>,
     draws_own_face: AtomicBool,
     shaped_words: Mutex<ShapedWords>,
+    known_emoji: Mutex<KnownEmoji>,
 }
 
 impl FontInfo {
@@ -502,6 +505,7 @@ impl DirectWriteState {
                 language_drops_features: OnceLock::new(),
                 draws_own_face: AtomicBool::new(false),
                 shaped_words: Mutex::default(),
+                known_emoji: Mutex::default(),
             },
             key,
         ))
@@ -544,6 +548,7 @@ impl DirectWriteState {
             language_drops_features: OnceLock::new(),
             draws_own_face: AtomicBool::new(false),
             shaped_words: Mutex::default(),
+            known_emoji: Mutex::default(),
         })
     }
 
@@ -860,6 +865,7 @@ impl DirectWriteState {
                     language_drops_features: OnceLock::new(),
                     draws_own_face: AtomicBool::new(false),
                     shaped_words: Mutex::default(),
+                    known_emoji: Mutex::default(),
                 };
                 Some(font_info)
             });
@@ -974,15 +980,31 @@ impl DirectWriteState {
         if font_runs.is_empty() {
             return Ok(glyphless_layout(text, font_size));
         }
-        if let Some(layout) = self.layout_plain_text(
+        if let Some(layout) =
+            self.layout_plain_text(components, scratch, text, font_size, font_runs)
+        {
+            return Ok(layout);
+        }
+        self.layout_text(
             components,
-            &mut scratch.plain_text,
+            scratch,
             text,
             font_size,
             font_runs,
-        ) {
-            return Ok(layout);
-        }
+            tab_interval,
+        )
+    }
+
+    /// Lays a line out with an `IDWriteTextLayout`.
+    fn layout_text(
+        &self,
+        components: &DirectWriteComponents,
+        scratch: &mut LineScratch,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        tab_interval: Option<Pixels>,
+    ) -> Result<LineLayout> {
         // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
         // and P3). Callers pass one paragraph at a time.
         let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
@@ -3242,6 +3264,8 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod emoji_line_tests;
 #[cfg(test)]
 mod font_bounds_tests;
 #[cfg(test)]
