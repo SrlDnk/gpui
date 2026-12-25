@@ -49,7 +49,9 @@
 
 use crate::{
     Action, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap, Keystroke,
-    ModifiersChangedEvent, Window, action::ActionRegistry,
+    ModifiersChangedEvent, Window,
+    action::ActionRegistry,
+    buffer_retention::{BufferRetention, SHRINK_DIVISOR, min_capacity_for, shrink_map, shrink_vec},
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
@@ -60,63 +62,6 @@ use std::{
     collections::BinaryHeap,
     rc::Rc,
 };
-
-const DISPATCH_BUFFER_SHRINK_DIVISOR: usize = 4;
-const DISPATCH_BUFFER_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_DISPATCH_BUFFER_BYTES: usize = 16 * 1024;
-
-#[derive(Default)]
-struct BufferRetention {
-    low_usage_frames: u32,
-    peak_low_usage: usize,
-}
-
-impl BufferRetention {
-    fn reset(&mut self) {
-        self.low_usage_frames = 0;
-        self.peak_low_usage = 0;
-    }
-
-    fn shrink_target(
-        &mut self,
-        capacity: usize,
-        used: usize,
-        min_capacity: usize,
-    ) -> Option<usize> {
-        if capacity > min_capacity && used <= capacity / DISPATCH_BUFFER_SHRINK_DIVISOR {
-            self.peak_low_usage = self.peak_low_usage.max(used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= DISPATCH_BUFFER_SHRINK_FRAMES {
-                let target = self.peak_low_usage.saturating_mul(2);
-                self.reset();
-                if target <= capacity / 2 {
-                    return Some(target);
-                }
-            }
-        } else {
-            self.reset();
-        }
-        None
-    }
-}
-
-fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
-    let min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<T>().max(1);
-    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
-        vec.shrink_to(target);
-    }
-}
-
-fn shrink_map<K: Eq + std::hash::Hash, V>(
-    map: &mut FxHashMap<K, V>,
-    retention: &mut BufferRetention,
-    used: usize,
-) {
-    let min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<(K, V)>().max(1);
-    if let Some(target) = retention.shrink_target(map.capacity(), used, min_capacity) {
-        map.shrink_to(target);
-    }
-}
 
 /// ID of a node within `DispatchTree`. Note that these are **not** stable between frames, and so a
 /// `DispatchNodeId` should only be used with the `DispatchTree` that provided it.
@@ -568,21 +513,19 @@ impl DispatchTree {
         shrink_map(&mut self.view_node_ids, &mut self.view_retention, view_used);
 
         let live_nodes = self.nodes.len().saturating_sub(self.free_nodes.len());
-        let nodes_min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<DispatchNode>().max(1);
         if let Some(target) = self.nodes_retention.shrink_target(
-            self.nodes.capacity(),
             live_nodes,
-            nodes_min_capacity,
+            self.nodes.capacity(),
+            min_capacity_for::<DispatchNode>(),
         ) {
             self.compact_free_tail(target);
         }
 
         let free_used = self.free_nodes.len();
-        let free_min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<Reverse<usize>>().max(1);
         if let Some(target) = self.free_nodes_retention.shrink_target(
-            self.free_nodes.capacity(),
             free_used,
-            free_min_capacity,
+            self.free_nodes.capacity(),
+            min_capacity_for::<Reverse<usize>>(),
         ) {
             self.free_nodes.shrink_to(target);
         }
@@ -600,10 +543,8 @@ impl DispatchTree {
                     break;
                 }
             }
-            let free_min_capacity =
-                MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<Reverse<usize>>().max(1);
-            if free.capacity() > free_min_capacity
-                && free.len() <= free.capacity() / DISPATCH_BUFFER_SHRINK_DIVISOR
+            if free.capacity() > min_capacity_for::<Reverse<usize>>()
+                && free.len() <= free.capacity() / SHRINK_DIVISOR
             {
                 let free_target = free.len().saturating_mul(2);
                 if free_target <= free.capacity() / 2 {
@@ -4238,7 +4179,8 @@ mod tests {
 
     #[test]
     fn dispatch_tree_reuses_lowest_free_slots_and_shrinks_after_sustained_low_usage() {
-        use super::{DISPATCH_BUFFER_SHRINK_FRAMES, DispatchNodeId};
+        use super::DispatchNodeId;
+        use crate::buffer_retention::SHRINK_FRAMES;
         use crate::{EntityId, FocusId};
         use slotmap::KeyData;
 
@@ -4310,7 +4252,7 @@ mod tests {
         assert_eq!(tree.nodes.capacity(), peak_nodes_capacity);
 
         // Drop back to 5 nodes: SHRINK_FRAMES - 1 low frames must keep peak capacity.
-        for _ in 0..(DISPATCH_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             let next = push_frame(&mut tree, 5);
             tree.free_nodes(live);
             live = next;
@@ -4350,8 +4292,9 @@ mod tests {
 
     #[test]
     fn dispatch_tree_truncation_preserves_high_cached_node_and_shrinks_when_it_closes() {
-        use super::{DISPATCH_BUFFER_SHRINK_FRAMES, DispatchNodeId};
+        use super::DispatchNodeId;
         use crate::FocusId;
+        use crate::buffer_retention::SHRINK_FRAMES;
         use slotmap::KeyData;
 
         let mut tree = test_dispatch_tree(Vec::new());
@@ -4381,7 +4324,7 @@ mod tests {
         let peak_capacity = tree.nodes.capacity();
         assert!(peak_capacity >= 1_000);
 
-        for _ in 0..(DISPATCH_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             tree.publish(Some(root));
         }
 
@@ -4396,7 +4339,7 @@ mod tests {
 
         // Once the cached node closes, the rest of the tail truncates and shrinks too.
         tree.free_nodes([cached_node]);
-        for _ in 0..DISPATCH_BUFFER_SHRINK_FRAMES {
+        for _ in 0..SHRINK_FRAMES {
             tree.publish(Some(root));
         }
         assert_eq!(tree.nodes.len(), 1);

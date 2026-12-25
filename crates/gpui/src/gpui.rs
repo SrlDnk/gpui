@@ -39,6 +39,7 @@ mod arena;
 mod asset_cache;
 mod assets;
 mod atlas;
+mod buffer_retention;
 mod color;
 mod easing;
 mod effect;

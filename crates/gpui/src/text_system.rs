@@ -16,7 +16,7 @@ use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::scene::{BufferRetention, shrink_vec};
+use crate::buffer_retention::{BufferRetention, shrink_vec};
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
     TextRenderingMode, px,

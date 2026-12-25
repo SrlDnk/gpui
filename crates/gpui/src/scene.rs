@@ -30,7 +30,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, Hsla, Path,
     PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels, TimedTransformation,
-    TransformationMatrix, path::PathTiles, point, size,
+    TransformationMatrix,
+    buffer_retention::{
+        BufferRetention, min_capacity_for, shrink_set, shrink_vec, shrink_vec_deque,
+    },
+    path::PathTiles,
+    point, size,
 };
 use smallvec::SmallVec;
 use std::{
@@ -178,74 +183,6 @@ impl DirectLayer {
     }
 }
 
-const SCENE_BUFFER_SHRINK_DIVISOR: usize = 4;
-const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Default)]
-pub(crate) struct BufferRetention {
-    low_usage_frames: u32,
-    peak_low_len: usize,
-}
-
-impl BufferRetention {
-    pub(crate) fn shrink_target(
-        &mut self,
-        used: usize,
-        capacity: usize,
-        elem_size: usize,
-    ) -> Option<usize> {
-        let allocated_bytes = capacity.saturating_mul(elem_size);
-        if allocated_bytes > MAX_IDLE_SCENE_BUFFER_BYTES
-            && used <= capacity / SCENE_BUFFER_SHRINK_DIVISOR
-        {
-            self.peak_low_len = self.peak_low_len.max(used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= SCENE_BUFFER_SHRINK_FRAMES {
-                let target = self.peak_low_len.saturating_mul(2);
-                self.reset();
-                return (target < capacity).then_some(target);
-            }
-        } else {
-            self.reset();
-        }
-        None
-    }
-
-    fn reset(&mut self) {
-        self.low_usage_frames = 0;
-        self.peak_low_len = 0;
-    }
-}
-
-pub(crate) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
-    debug_assert!(vec.is_empty());
-    if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
-        vec.shrink_to(target);
-    }
-}
-
-pub(crate) fn shrink_map<K, V, S>(
-    map: &mut std::collections::HashMap<K, V, S>,
-    retention: &mut BufferRetention,
-    used: usize,
-) where
-    K: Eq + std::hash::Hash,
-    S: std::hash::BuildHasher,
-{
-    debug_assert!(map.is_empty());
-    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
-        map.shrink_to(target);
-    }
-}
-
-fn shrink_vec_deque<T>(deque: &mut VecDeque<T>, retention: &mut BufferRetention, used: usize) {
-    debug_assert!(deque.is_empty());
-    if let Some(target) = retention.shrink_target(used, deque.capacity(), size_of::<T>()) {
-        deque.shrink_to(target);
-    }
-}
-
 #[derive(Default)]
 struct FramePeaks {
     layer_primitives: usize,
@@ -340,10 +277,11 @@ impl SortScratch {
         shrink_vec(&mut self.keys, &mut self.keys_retention, keys_used);
         self.counts.clear();
         shrink_vec(&mut self.counts, &mut self.counts_retention, counts_used);
-        if let Some(target) =
-            self.perm_retention
-                .shrink_target(perm_used, self.perm.capacity(), size_of::<u32>())
-        {
+        if let Some(target) = self.perm_retention.shrink_target(
+            perm_used,
+            self.perm.capacity(),
+            min_capacity_for::<u32>(),
+        ) {
             self.perm.clear();
             self.perm.shrink_to(target);
         }
@@ -3215,11 +3153,7 @@ impl PaintedNativeViews {
         self.inline.clear();
         let used = self.overflow.len();
         self.overflow.clear();
-        if let Some(target) =
-            retention.shrink_target(used, self.overflow.capacity(), size_of::<NativeViewId>())
-        {
-            self.overflow.shrink_to(target);
-        }
+        shrink_set(&mut self.overflow, retention, used);
     }
 }
 
@@ -3617,6 +3551,7 @@ fn is_occluded_by_active(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer_retention::{MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -5221,7 +5156,7 @@ mod tests {
             peak_layer_prims_cap >= 1_000,
             "peak_layer_prims_cap={peak_layer_prims_cap}"
         );
-        assert!(peak_perm_cap * size_of::<u32>() > MAX_IDLE_SCENE_BUFFER_BYTES);
+        assert!(peak_perm_cap * size_of::<u32>() > MAX_IDLE_BUFFER_BYTES);
 
         // First clear records the spike frame without shrinking.
         scene.clear();
@@ -5245,7 +5180,7 @@ mod tests {
             scene.clear();
         };
 
-        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             paint_small_frame(&mut scene);
         }
         assert_eq!(scene.quads.capacity(), peak_quads_cap);
@@ -5312,9 +5247,9 @@ mod tests {
 
         paint_occluded_frame(&mut scene);
         let steady_quad_cap = scene.quads.capacity();
-        assert!(steady_quad_cap * size_of::<Quad>() > MAX_IDLE_SCENE_BUFFER_BYTES);
+        assert!(steady_quad_cap * size_of::<Quad>() > MAX_IDLE_BUFFER_BYTES);
 
-        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES + 10) {
+        for _ in 0..(SHRINK_FRAMES + 10) {
             paint_occluded_frame(&mut scene);
         }
         assert_eq!(scene.quads.capacity(), steady_quad_cap);
@@ -5338,13 +5273,13 @@ mod tests {
         scene.clear();
 
         // Back-to-back clears with no frame activity between them must not advance hysteresis.
-        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES * 2) {
+        for _ in 0..(SHRINK_FRAMES * 2) {
             scene.clear();
         }
         assert_eq!(scene.quads.capacity(), peak_quads_cap);
 
         // Actual empty frames (finish + clear) do advance hysteresis and release idle memory.
-        for _ in 0..SCENE_BUFFER_SHRINK_FRAMES {
+        for _ in 0..SHRINK_FRAMES {
             scene.finish();
             scene.clear();
         }
@@ -5367,13 +5302,13 @@ mod tests {
         scene.finish();
         let peak_keys_cap = scene.sort_scratch.keys.capacity();
         assert!(
-            peak_keys_cap * size_of::<(u64, u32)>() > MAX_IDLE_SCENE_BUFFER_BYTES,
+            peak_keys_cap * size_of::<(u64, u32)>() > MAX_IDLE_BUFFER_BYTES,
             "peak_keys_cap={peak_keys_cap}"
         );
         scene.clear();
 
         // Already-sorted small frames leave `scratch.keys` unused and release it after 64 frames.
-        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             scene.insert_primitive(make_mono_at(0.0, 0.0, 0));
             scene.finish();
             scene.clear();

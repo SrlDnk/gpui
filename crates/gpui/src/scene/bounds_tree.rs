@@ -1,6 +1,7 @@
 use crate::{
     Bounds, ScaledPixels,
-    scene::{BufferRetention, PaintCustom, PrimitiveKind, Quad, shrink_vec},
+    buffer_retention::{BufferRetention, shrink_vec},
+    scene::{PaintCustom, PrimitiveKind, Quad},
 };
 use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
@@ -1338,6 +1339,7 @@ mod tests {
     mod order_history;
 
     use super::*;
+    use crate::buffer_retention::{MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
     use crate::{Bounds, Point, ScaledPixels, Size};
     use rand::{Rng, SeedableRng};
 
@@ -2232,14 +2234,14 @@ mod tests {
             tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
         }
         let peak_bytes = tree.allocated_bytes();
-        assert!(peak_bytes > crate::scene::MAX_IDLE_SCENE_BUFFER_BYTES * 2);
+        assert!(peak_bytes > MAX_IDLE_BUFFER_BYTES * 2);
 
         // First clear records the spike frame and must keep capacity intact.
         tree.clear();
         assert_eq!(tree.allocated_bytes(), peak_bytes);
 
         // Sustained low usage must wait for the full hysteresis window.
-        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             for i in 0..4 {
                 tree.insert(bounds(i as f32 * 20.0, 0.0, 10.0, 10.0), quad, shadow);
             }
@@ -2278,7 +2280,7 @@ mod tests {
         tree.clear();
 
         // Almost exhaust the shrink window.
-        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             tree.insert(bounds(0.0, 0.0, 10.0, 10.0), quad, shadow);
             tree.clear();
         }
@@ -2293,7 +2295,7 @@ mod tests {
         tree.clear();
         assert_eq!(tree.allocated_bytes(), peak_bytes);
 
-        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             tree.insert(bounds(0.0, 0.0, 10.0, 10.0), quad, shadow);
             tree.clear();
         }

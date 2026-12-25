@@ -1,7 +1,8 @@
 use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, DevicePixels, ImageId, ParsedSvg,
-    PlatformAtlas, RenderImage, RenderImageParams, Size, Window, scene::BufferRetention,
+    PlatformAtlas, RenderImage, RenderImageParams, Size, Window,
+    buffer_retention::{BufferRetention, min_capacity_for, shrink_map},
 };
 use anyhow::Result;
 use gpui_util::{
@@ -110,7 +111,7 @@ impl ImageOwners {
         if let Some(target) = self.retention.shrink_target(
             self.entries.len(),
             self.entries.capacity(),
-            size_of::<ImageOwner>() + size_of::<(ImageId, usize)>(),
+            min_capacity_for::<(ImageOwner, (ImageId, usize))>(),
         ) {
             self.entries.shrink_to(target);
             self.indices.shrink_to(target);
@@ -403,13 +404,8 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        if let Some(target) = self.tile_retention.shrink_target(
-            self.resident_tiles.len(),
-            self.resident_tiles.capacity(),
-            size_of::<(ImageTileKey, ResidentImageTile)>(),
-        ) {
-            self.resident_tiles.shrink_to(target);
-        }
+        let used = self.resident_tiles.len();
+        shrink_map(&mut self.resident_tiles, &mut self.tile_retention, used);
         self.owners.trim();
         if self.resident_tiles.is_empty() {
             return;

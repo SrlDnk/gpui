@@ -26,8 +26,9 @@
 //! and an interior.
 
 use crate::{
-    Bounds, PathCurve, PathTile, Point, ScaledPixels, point,
-    scene::{BufferRetention, shrink_vec},
+    Bounds, PathCurve, PathTile, Point, ScaledPixels,
+    buffer_retention::{BufferRetention, min_capacity_for, shrink_vec},
+    point,
 };
 use gpui_util::collections::FxBuildHasher;
 use std::{cell::RefCell, hash::BuildHasher, sync::OnceLock};
@@ -1005,11 +1006,11 @@ impl Binner {
         shrink_vec(&mut self.steps, &mut self.retention.steps, steps_used);
         // Keep `keys` initialized across calls so `fill_cells` avoids re-zeroing it;
         // still shrink capacity after sustained low usage.
-        if let Some(target) =
-            self.retention
-                .keys
-                .shrink_target(keys_used, self.keys.capacity(), size_of::<u64>())
-        {
+        if let Some(target) = self.retention.keys.shrink_target(
+            keys_used,
+            self.keys.capacity(),
+            min_capacity_for::<u64>(),
+        ) {
             self.keys.clear();
             self.keys.shrink_to(target);
         }

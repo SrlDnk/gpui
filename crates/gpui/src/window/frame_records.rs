@@ -19,6 +19,9 @@ use super::{
 use crate::{
     App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
     Window, WindowControlArea,
+    buffer_retention::{
+        BufferRetention, SHRINK_DIVISOR, SHRINK_FRAMES, min_capacity_for, shrink_vec,
+    },
     element::PathHash,
     elements::GroupHitbox,
     key_dispatch::DispatchNodeId,
@@ -126,62 +129,13 @@ pub(crate) struct Child {
     pub(crate) offset: u32,
 }
 
-const FRAME_RECORD_SHRINK_DIVISOR: usize = 4;
-const FRAME_RECORD_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_FRAME_RECORD_BYTES: usize = 16 * 1024;
 const MAX_IDLE_POOLED_RECORD_BYTES: usize = 4 * 1024;
-
-#[derive(Default)]
-struct BufferRetention {
-    low_usage_frames: u32,
-    peak_low_usage: usize,
-}
-
-impl BufferRetention {
-    fn reset(&mut self) {
-        self.low_usage_frames = 0;
-        self.peak_low_usage = 0;
-    }
-
-    fn shrink_target(
-        &mut self,
-        capacity: usize,
-        used: usize,
-        min_capacity: usize,
-    ) -> Option<usize> {
-        if capacity > min_capacity && used <= capacity / FRAME_RECORD_SHRINK_DIVISOR {
-            self.peak_low_usage = self.peak_low_usage.max(used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= FRAME_RECORD_SHRINK_FRAMES {
-                let target = self.peak_low_usage.saturating_mul(2);
-                self.reset();
-                if target <= capacity / 2 {
-                    return Some(target);
-                }
-            }
-        } else {
-            self.reset();
-        }
-        None
-    }
-}
-
-fn min_capacity_for<T>() -> usize {
-    MAX_IDLE_FRAME_RECORD_BYTES / size_of::<T>().max(1)
-}
-
-fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
-    let min_capacity = min_capacity_for::<T>();
-    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
-        vec.shrink_to(target);
-    }
-}
 
 fn shrink_sparse_map<V>(map: &mut SparseMap<V>, retention: &mut BufferRetention) {
     let min_capacity = min_capacity_for::<(FrameRecordId, V)>();
     let capacity = map.capacity();
     let used = map.len();
-    if let Some(target) = retention.shrink_target(capacity, used, min_capacity) {
+    if let Some(target) = retention.shrink_target(used, capacity, min_capacity) {
         let mut rebuilt = SparseMap::with_capacity_and_hasher(target, FxBuildHasher);
         if rebuilt.capacity() >= capacity {
             return;
@@ -381,9 +335,9 @@ impl FrameRecord {
         fn shrink_lane<T>(vec: &mut Vec<T>, used: usize, low_usage_frames: &mut u8) {
             let cap = vec.capacity();
             let min_cap = MAX_IDLE_POOLED_RECORD_BYTES / size_of::<T>().max(1);
-            if cap > min_cap && used <= cap / FRAME_RECORD_SHRINK_DIVISOR {
+            if cap > min_cap && used <= cap / SHRINK_DIVISOR {
                 *low_usage_frames = low_usage_frames.saturating_add(1);
-                if u32::from(*low_usage_frames) >= FRAME_RECORD_SHRINK_FRAMES {
+                if u32::from(*low_usage_frames) >= SHRINK_FRAMES {
                     let target = used.saturating_mul(2);
                     if target <= cap / 2 {
                         vec.shrink_to(target);
@@ -494,7 +448,7 @@ impl RootRecordRetention {
             vec.shrink_to(target);
         }
         let combined_capacity = vec.capacity().max(other_capacity);
-        if let Some(target) = retention.shrink_target(combined_capacity, used, min_capacity) {
+        if let Some(target) = retention.shrink_target(used, combined_capacity, min_capacity) {
             if vec.capacity() > min_capacity && target < vec.capacity() {
                 vec.shrink_to(target);
             }
@@ -2152,6 +2106,7 @@ impl FrameRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer_retention::MAX_IDLE_BUFFER_BYTES;
     use crate::{
         AtlasTextureId, AtlasTextureKind, AtlasTile, ContentMask, Quad, ScaledPixels,
         SpriteAnimationId, SubpixelSprite, TileId, TimedTransformation, TransformationMatrix,
@@ -2593,7 +2548,7 @@ mod tests {
         // Frame 1 after recovery recycles the recovery root (high usage); then
         // SHRINK_FRAMES - 1 low recycles keep capacity intact.
         run_root_frame(&mut records, &mut freed, 4);
-        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             run_root_frame(&mut records, &mut freed, 4);
         }
         assert_eq!(root_capacities(&records), (peak_hitboxes, peak_scopes));
@@ -2706,7 +2661,7 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        for _ in 0..(2 * (FRAME_RECORD_SHRINK_FRAMES - 1) + 1) {
+        for _ in 0..(2 * (SHRINK_FRAMES - 1) + 1) {
             run_small_child(&mut records, &mut freed);
         }
         assert_eq!(max_child_paint_cap(&records), peak_cap);
@@ -2752,8 +2707,7 @@ mod tests {
         assert_eq!(freed.layout_scopes.capacity(), peak_freed_scopes_cap);
 
         // Advance past idle record pool eviction (128 frames) + shrink window (64 frames).
-        for _ in 0..(RECORD_POOL_SWEEP_INTERVAL as usize * 3 + FRAME_RECORD_SHRINK_FRAMES as usize)
-        {
+        for _ in 0..(RECORD_POOL_SWEEP_INTERVAL as usize * 3 + SHRINK_FRAMES as usize) {
             freed.clear();
             let prev = records.begin_frame();
             records.finish_frame(prev, &mut freed);
@@ -2781,7 +2735,7 @@ mod tests {
         let peak_cap = freed.layout_scopes.capacity();
         assert!(peak_cap >= 3_000);
 
-        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES + 5) {
+        for _ in 0..(SHRINK_FRAMES + 5) {
             freed.layout_scopes.clear();
             for index in 0..(peak_cap / 2) {
                 freed.layout_scopes.push(PathHash::EMPTY.mix_depth(index));
@@ -2837,7 +2791,7 @@ mod tests {
             records.reuse_paint(kept);
             records.finish_frame(prev, freed);
         };
-        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+        for _ in 0..SHRINK_FRAMES - 1 {
             step_kept(&mut records, &mut freed);
         }
         assert_eq!(records.window_control_hitboxes.capacity(), peak_wc_cap);
@@ -2890,7 +2844,7 @@ mod tests {
         // Keep more than one quarter of peak capacity alive every frame.
         let keep = peak_cap / 4 + 1;
         assert!(keep <= children.len());
-        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES + 5) {
+        for _ in 0..(SHRINK_FRAMES + 5) {
             freed.clear();
             let prev = records.begin_frame();
             for &child in &children[..keep] {
@@ -2923,8 +2877,8 @@ mod tests {
     #[test]
     fn pooled_child_shrinks_idle_lane_while_another_lane_stays_busy() {
         let mut record = FrameRecord::default();
-        let hitbox_cap = (MAX_IDLE_FRAME_RECORD_BYTES / size_of::<RecordedHitbox>()) * 2;
-        let child_cap = (MAX_IDLE_FRAME_RECORD_BYTES / size_of::<Child>()) * 2;
+        let hitbox_cap = (MAX_IDLE_BUFFER_BYTES / size_of::<RecordedHitbox>()) * 2;
+        let child_cap = (MAX_IDLE_BUFFER_BYTES / size_of::<Child>()) * 2;
         record.hitboxes.reserve_exact(hitbox_cap);
         record.paint_children.reserve_exact(child_cap);
         let initial_hitbox_cap = record.hitboxes.capacity();
@@ -2944,7 +2898,7 @@ mod tests {
             prepaint_children: 0,
             paint_children: busy_children,
         };
-        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+        for _ in 0..SHRINK_FRAMES - 1 {
             record.shrink_pooled_child(usage);
             assert_eq!(record.hitboxes.capacity(), initial_hitbox_cap);
             assert_eq!(record.paint_children.capacity(), initial_child_cap);
@@ -2965,7 +2919,7 @@ mod tests {
             .reserve_exact(cap);
         let initial_cap = record.paint_operations.monochrome_sprites.capacity();
         assert!(initial_cap * sprite_size > MAX_IDLE_POOLED_RECORD_BYTES);
-        assert!(initial_cap * sprite_size < MAX_IDLE_FRAME_RECORD_BYTES);
+        assert!(initial_cap * sprite_size < MAX_IDLE_BUFFER_BYTES);
 
         let usage = RecordUsage {
             hitboxes: 0,
@@ -2980,7 +2934,7 @@ mod tests {
             prepaint_children: 0,
             paint_children: 0,
         };
-        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+        for _ in 0..SHRINK_FRAMES - 1 {
             record.shrink_pooled_child(usage);
             assert_eq!(
                 record.paint_operations.monochrome_sprites.capacity(),
@@ -3063,7 +3017,7 @@ mod tests {
         let peak_cap = records.records.capacity();
         assert!(peak_cap >= count);
 
-        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+        for _ in 0..SHRINK_FRAMES - 1 {
             freed.clear();
             let prev = records.begin_frame();
             records.finish_frame(prev, &mut freed);
@@ -3124,7 +3078,7 @@ mod tests {
             records.reuse_paint(kept);
             records.finish_frame(prev, freed);
         };
-        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+        for _ in 0..SHRINK_FRAMES - 1 {
             step_kept(&mut records, &mut freed);
         }
         assert_eq!(records.line_layouts.capacity(), peak_cap);

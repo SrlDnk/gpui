@@ -61,13 +61,14 @@ use crate::{
     WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
+    buffer_retention::{BufferRetention, min_capacity_for, shrink_map, shrink_set, shrink_vec},
     element::PathHash,
     elements::{EnclosingGroup, GroupHitbox, GroupHitboxes},
     key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
     prelude::*,
     px, rems,
-    scene::{BufferRetention, GlyphSprite, SpriteAnimation, shrink_vec},
+    scene::{GlyphSprite, SpriteAnimation},
     size,
     svg_renderer::SvgContent,
     text_system::{GlyphKey, LineLayoutIndex},
@@ -1408,7 +1409,7 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         if let Some(target) = self.slots_retention.shrink_target(
             self.len,
             self.slots.capacity(),
-            size_of::<CompactSlot<V>>(),
+            min_capacity_for::<CompactSlot<V>>(),
         ) {
             let mut free = mem::take(&mut self.free_indices).into_vec();
             free.sort_unstable_by_key(|Reverse(index)| *index);
@@ -1449,7 +1450,7 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         if let Some(free_target) = self.free_indices_retention.shrink_target(
             self.free_indices.len(),
             self.free_indices.capacity(),
-            size_of::<Reverse<u32>>(),
+            min_capacity_for::<Reverse<u32>>(),
         ) {
             self.free_indices.shrink_to(free_target);
         }
@@ -5525,13 +5526,11 @@ impl Window {
 
         let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
-        if let Some(target) = self.dirty_views_retention.shrink_target(
+        shrink_set(
+            &mut self.dirty_views,
+            &mut self.dirty_views_retention,
             dirty_views_used,
-            self.dirty_views.capacity(),
-            size_of::<EntityId>(),
-        ) {
-            self.dirty_views.shrink_to(target);
-        }
+        );
         self.rendered_frame.window_active = self.active.get();
 
         // Register the last painted input handler with the platform window.
@@ -5707,17 +5706,12 @@ impl Window {
                 }
             }
         }
-        if let Some(target) = self
-            .rendered_frame
-            .element_state_ids_retention
-            .shrink_target(
-                self.rendered_frame.element_state_ids.len(),
-                self.rendered_frame.element_state_ids.capacity(),
-                size_of::<(GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>)>(),
-            )
-        {
-            self.rendered_frame.element_state_ids.shrink_to(target);
-        }
+        let used = self.rendered_frame.element_state_ids.len();
+        shrink_map(
+            &mut self.rendered_frame.element_state_ids,
+            &mut self.rendered_frame.element_state_ids_retention,
+            used,
+        );
         self.rendered_frame.deferred_draws.compact_after_frame();
         self.rendered_frame.element_states.compact_after_frame();
     }
@@ -5733,13 +5727,11 @@ impl Window {
             &mut invalidator.notified_views_retention,
             used,
         );
-        if let Some(target) = invalidator.notified_view_ids_retention.shrink_target(
+        shrink_set(
+            &mut invalidator.notified_view_ids,
+            &mut invalidator.notified_view_ids_retention,
             used,
-            invalidator.notified_view_ids.capacity(),
-            size_of::<EntityId>(),
-        ) {
-            invalidator.notified_view_ids.shrink_to(target);
-        }
+        );
         self.processed_view_notifications = 0;
     }
 

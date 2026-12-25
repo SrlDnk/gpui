@@ -106,6 +106,9 @@ mod disconnect_tests;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
+use crate::buffer_retention::{
+    BufferRetention, shrink_map, shrink_set, shrink_small_vec, shrink_vec,
+};
 use crate::{App, Bounds, ContentMask, FocusId, HitboxId, Pixels, SharedString, Window};
 #[cfg(doc)]
 use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
@@ -125,87 +128,6 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
-
-const BUFFER_SHRINK_DIVISOR: usize = 4;
-const BUFFER_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_BUFFER_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Default)]
-struct BufferRetention {
-    low_usage_frames: u32,
-    peak_low_len: usize,
-}
-
-impl BufferRetention {
-    fn shrink_target(&mut self, used: usize, capacity: usize, elem_size: usize) -> Option<usize> {
-        let allocated_bytes = capacity.saturating_mul(elem_size);
-        if allocated_bytes > MAX_IDLE_BUFFER_BYTES && used <= capacity / BUFFER_SHRINK_DIVISOR {
-            self.peak_low_len = self.peak_low_len.max(used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= BUFFER_SHRINK_FRAMES {
-                let target = self.peak_low_len.saturating_mul(2);
-                self.low_usage_frames = 0;
-                self.peak_low_len = 0;
-                return (target < capacity).then_some(target);
-            }
-        } else {
-            self.low_usage_frames = 0;
-            self.peak_low_len = 0;
-        }
-        None
-    }
-}
-
-fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
-    debug_assert!(vec.is_empty());
-    if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
-        vec.shrink_to(target);
-    }
-}
-
-fn shrink_map<K, V, S>(
-    map: &mut std::collections::HashMap<K, V, S>,
-    retention: &mut BufferRetention,
-    used: usize,
-) where
-    K: Eq + Hash,
-    S: std::hash::BuildHasher,
-{
-    debug_assert!(map.is_empty());
-    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
-        map.shrink_to(target);
-    }
-}
-
-fn shrink_set<K, S>(
-    set: &mut std::collections::HashSet<K, S>,
-    retention: &mut BufferRetention,
-    used: usize,
-) where
-    K: Eq + Hash,
-    S: std::hash::BuildHasher,
-{
-    debug_assert!(set.is_empty());
-    if let Some(target) = retention.shrink_target(used, set.capacity(), size_of::<K>()) {
-        set.shrink_to(target);
-    }
-}
-
-fn shrink_small_vec<A: smallvec::Array>(
-    vec: &mut SmallVec<A>,
-    retention: &mut BufferRetention,
-    used: usize,
-) {
-    debug_assert!(vec.is_empty());
-    if vec.spilled()
-        && let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<A::Item>())
-    {
-        vec.shrink_to_fit();
-        if target > vec.inline_size() {
-            vec.reserve_exact(target);
-        }
-    }
-}
 
 #[derive(Default)]
 struct A11yRetention {

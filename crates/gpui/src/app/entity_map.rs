@@ -29,7 +29,10 @@ use super::{
     Context,
     accessed_entities::{AccessRecording, AccessScope, TrackedEntities, TrackedEntityChanges},
 };
-use crate::{scene::BufferRetention, util::atomic_incr_if_not_zero};
+use crate::{
+    buffer_retention::{BufferRetention, shrink_set, shrink_vec},
+    util::atomic_incr_if_not_zero,
+};
 
 slotmap::new_key_type! {
     /// A unique identifier for a entity across the application.
@@ -306,24 +309,17 @@ impl EntityMap {
         accessed_entities.frame.entities.clear();
         accessed_entities.frame.recordings.clear();
         accessed_entities.new_recordings = 0;
-        if let Some(target) = accessed_entities.frame_retention.shrink_target(
+        shrink_set(
+            &mut accessed_entities.frame.entities,
+            &mut accessed_entities.frame_retention,
             frame_used,
-            accessed_entities.frame.entities.capacity(),
-            size_of::<EntityId>(),
-        ) {
-            accessed_entities.frame.entities.shrink_to(target);
-        }
+        );
 
         // Effects can drain the queue many times between draws. Sample the largest
         // batch once per draw, including any IDs still waiting for cleanup.
         let ids = &mut self.ref_counts.write().dropped_entity_ids;
         let used = mem::take(&mut self.dropped_ids_peak).max(ids.len());
-        if let Some(target) =
-            self.dropped_ids_retention
-                .shrink_target(used, ids.capacity(), size_of::<EntityId>())
-        {
-            ids.shrink_to(target);
-        }
+        shrink_vec(ids, &mut self.dropped_ids_retention, used);
     }
 
     pub(super) fn push_access_scope(&mut self) {

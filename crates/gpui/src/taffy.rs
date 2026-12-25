@@ -1,6 +1,7 @@
 use crate::{
     AbsoluteLength, Along as _, App, Axis, Bounds, DefiniteLength, Edges, GridTemplate, Length,
     Pixels, Point, Size, Style, StyleRefinement, Window,
+    buffer_retention::{BufferRetention, shrink_map, shrink_vec},
     element::PathHash,
     size,
     util::{
@@ -509,63 +510,7 @@ impl Default for LayoutCache {
     }
 }
 
-const LAYOUT_BUFFER_SHRINK_DIVISOR: usize = 4;
-const LAYOUT_BUFFER_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_LAYOUT_BUFFER_BYTES: usize = 16 * 1024;
 const MIN_TAFFY_NODE_CAPACITY: usize = 64;
-
-#[derive(Default)]
-struct BufferRetention {
-    low_usage_frames: u32,
-    peak_low_usage: usize,
-}
-
-impl BufferRetention {
-    fn reset(&mut self) {
-        self.low_usage_frames = 0;
-        self.peak_low_usage = 0;
-    }
-
-    fn shrink_target(
-        &mut self,
-        capacity: usize,
-        used: usize,
-        min_capacity: usize,
-    ) -> Option<usize> {
-        if capacity > min_capacity && used <= capacity / LAYOUT_BUFFER_SHRINK_DIVISOR {
-            self.peak_low_usage = self.peak_low_usage.max(used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= LAYOUT_BUFFER_SHRINK_FRAMES {
-                let target = self.peak_low_usage.saturating_mul(2);
-                self.reset();
-                if target <= capacity / 2 {
-                    return Some(target);
-                }
-            }
-        } else {
-            self.reset();
-        }
-        None
-    }
-}
-
-fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
-    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<T>().max(1);
-    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
-        vec.shrink_to(target);
-    }
-}
-
-fn shrink_map<K: Eq + std::hash::Hash, V>(
-    map: &mut FxHashMap<K, V>,
-    retention: &mut BufferRetention,
-    used: usize,
-) {
-    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<(K, V)>().max(1);
-    if let Some(target) = retention.shrink_target(map.capacity(), used, min_capacity) {
-        map.shrink_to(target);
-    }
-}
 
 fn new_taffy_tree(capacity: usize) -> TaffyTree {
     let mut taffy = TaffyTree::with_capacity(capacity);
@@ -678,7 +623,7 @@ impl TaffyLayoutEngine {
             .max(self.absolute_layouts.capacity());
         if let Some(raw_target) =
             self.node_retention
-                .shrink_target(node_capacity, live_nodes, MIN_TAFFY_NODE_CAPACITY)
+                .shrink_target(live_nodes, node_capacity, MIN_TAFFY_NODE_CAPACITY)
         {
             let target = if raw_target == 0 {
                 0
@@ -2151,8 +2096,8 @@ impl LayoutCache {
             diverged.shrink_idle();
         }
         if let Some(target) = self.diverged_scopes_retention.shrink_target(
-            self.diverged_scopes.capacity(),
             diverged_used,
+            self.diverged_scopes.capacity(),
             0,
         ) {
             self.diverged_scopes.truncate(target);
@@ -3449,6 +3394,7 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer_retention::{MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -5049,7 +4995,7 @@ mod tests {
         let (spike_nodes, peak_node_capacity, peak_aux_bytes, _) = draw_and_stats(cx);
         assert!(spike_nodes >= 2_000);
         assert!(peak_node_capacity >= 2_000);
-        assert!(peak_aux_bytes > MAX_IDLE_LAYOUT_BUFFER_BYTES * 4);
+        assert!(peak_aux_bytes > MAX_IDLE_BUFFER_BYTES * 4);
 
         // Drop to 4 items. First frame moves removed nodes to free_nodes; second frame
         // removes them from Taffy (frame 1 of low usage).
@@ -5072,7 +5018,7 @@ mod tests {
         // low-usage frames must keep capacity intact.
         count.set(4);
         draw_and_stats(cx);
-        for _ in 0..(LAYOUT_BUFFER_SHRINK_FRAMES - 1) {
+        for _ in 0..(SHRINK_FRAMES - 1) {
             draw_and_stats(cx);
         }
         let (_, before_shrink_capacity, _, _) = {
@@ -5187,7 +5133,7 @@ mod tests {
         // Hide the heavy subtree and advance frames using cached-view replay
         // (`clear_dropping`) without dirtying `panel`.
         show_heavy.set(false);
-        for next in 1..=(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 3) {
+        for next in 1..=(SHRINK_FRAMES as usize + 3) {
             tick.set(next);
             root.update(cx, |_, cx| cx.notify());
             cx.run_until_parked_with_frame();
@@ -5259,7 +5205,7 @@ mod tests {
         draw_capacity(cx);
 
         // Within the 64-frame low-usage window, include a 200-node frame (still <= peak / 4).
-        for frame in 0..LAYOUT_BUFFER_SHRINK_FRAMES {
+        for frame in 0..SHRINK_FRAMES {
             count.set(if frame == 10 { 200 } else { 4 });
             draw_capacity(cx);
         }
@@ -5273,7 +5219,7 @@ mod tests {
 
         // Another 64 frames at 4 nodes shrink all the way down to MIN_TAFFY_NODE_CAPACITY.
         count.set(4);
-        for _ in 0..LAYOUT_BUFFER_SHRINK_FRAMES {
+        for _ in 0..SHRINK_FRAMES {
             draw_capacity(cx);
         }
         let final_capacity = cx
@@ -6264,14 +6210,14 @@ mod tests {
         draw(cx, 0, 0);
         let peak_aux = draw(cx, 1, 1);
         assert!(
-            peak_aux > MAX_IDLE_LAYOUT_BUFFER_BYTES * 4,
+            peak_aux > MAX_IDLE_BUFFER_BYTES * 4,
             "expected large diverged scratch peak, got {peak_aux}"
         );
 
         // Keep slot 0 active while slot 1 is idle across the hysteresis window: slot 1's
         // inner buffers must still shrink via `shrink_idle`.
         let mut after_partial_idle = peak_aux;
-        for step in 0..(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 2) {
+        for step in 0..(SHRINK_FRAMES as usize + 2) {
             after_partial_idle = draw(cx, 2, step);
         }
         assert!(
@@ -6280,7 +6226,7 @@ mod tests {
         );
 
         // Steady state across the hysteresis window shrinks `diverged_scopes` down too.
-        for step in 0..(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 2) {
+        for step in 0..(SHRINK_FRAMES as usize + 2) {
             draw(cx, 3, step);
         }
 

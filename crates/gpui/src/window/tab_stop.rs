@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::scene::{BufferRetention, shrink_map, shrink_vec};
+use crate::buffer_retention::{BufferRetention, shrink_map, shrink_vec};
 use crate::{FocusHandle, FocusId};
 
 #[derive(Debug, Default)]
