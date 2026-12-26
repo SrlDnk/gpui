@@ -1466,6 +1466,119 @@ fn tiny_tile_churn_does_not_overlap_a_live_tile() -> Result<()> {
     Ok(())
 }
 
+/// Metal doesn't build effects in the background, so it has no generated shaders.
+#[cfg(not(target_os = "macos"))]
+mod generated_shaders {
+    use super::*;
+    use gpui::{
+        BackdropEffect, EffectFormat, EffectProgram, EffectState, EffectStep, PaintCustom,
+        test_effects::{generated, generated_fill, generated_image, green_image, image_over},
+    };
+    use std::rc::Rc;
+
+    const SIZE: [u32; 2] = [64, 64];
+
+    /// `effect` over a red frame.
+    fn scene_of(effect: BackdropEffect) -> Scene {
+        let red = solid_quad(0., 0., 64., 64., gpui::red());
+        let clip = red.content_mask;
+        let mut scene = Scene::default();
+        scene.insert_primitive(red);
+        scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+        scene.finish();
+        scene
+    }
+
+    /// Builds what `effect` lacks and returns the state after that.
+    fn built(renderer: &dyn PlatformHeadlessRenderer, effect: &BackdropEffect) -> EffectState {
+        if let (_, Some(build)) = renderer.prepare_backdrop_effect(effect) {
+            build();
+        }
+        let (state, build) = renderer.prepare_backdrop_effect(effect);
+        assert!(build.is_none());
+        state
+    }
+
+    #[test]
+    fn each_instance_is_drawn_once_the_shader_is_ready() -> Result<()> {
+        let mut renderer = headless_renderer()?;
+        let program = generated("color");
+        let effect = |instances| generated_fill(&program, instances, SIZE);
+        let (state, build) = renderer.prepare_backdrop_effect(&effect(0..2));
+        assert_eq!(state, EffectState::Building);
+        assert!(build.is_some());
+        build.context("nothing to build")?();
+        for (instances, left, right) in [
+            (0..1, GREEN, RED),
+            (0..2, GREEN, GREEN),
+            (1..2, RED, GREEN),
+            (0..0, RED, RED),
+        ] {
+            assert_eq!(
+                built(&*renderer, &effect(instances.clone())),
+                EffectState::Ready
+            );
+            let scene = scene_of(effect(instances));
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            assert_pixel(&image, 16, 32, left);
+            assert_pixel(&image, 48, 32, right);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_that_is_not_valid_only_fails_its_effect() -> Result<()> {
+        let mut renderer = headless_renderer()?;
+        let valid = &generated("color").source;
+        let unwritten = "fn fragment(@location(0) unwritten: vec2f)";
+        for source in [
+            generated("missing").source.clone(),
+            valid.replace("fn fragment()", unwritten),
+        ] {
+            assert_ne!(source, *valid);
+            let program = Arc::new(EffectProgram {
+                label: "generated".into(),
+                source,
+            });
+            let broken = generated_fill(&program, 0..1, SIZE);
+            let EffectState::Failed(reason) = built(&*renderer, &broken) else {
+                anyhow::bail!("a broken shader isn't refused");
+            };
+            assert!(reason.starts_with("generated: "), "{reason}");
+            let image = renderer.render_scene_to_image(&scene_of(broken), device_size(64, 64))?;
+            assert_pixel(&image, 16, 32, RED);
+        }
+
+        // A step that no renderer accepts fails without a build.
+        let mut without_area = generated_fill(&generated("color"), 0..1, SIZE);
+        if let [EffectStep::Program { area, .. }] = without_area.steps.as_mut_slice() {
+            *area = None;
+        }
+        let (state, build) = renderer.prepare_backdrop_effect(&without_area);
+        assert!(matches!(state, EffectState::Failed(_)), "{state:?}");
+        assert!(build.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_is_ready_with_the_shaders_of_its_images() -> Result<()> {
+        let mut renderer = headless_renderer()?;
+        let everywhere = [0., 0., 64., 64.];
+        let image = generated_image(&generated("color"), 0..2, EffectFormat::Rgba16Float);
+        let effect = image_over(image, everywhere, SIZE);
+        // The draw over the frame is there already, so that only the image lacks something.
+        let drawn = image_over(green_image(), everywhere, SIZE);
+        assert_eq!(built(&*renderer, &drawn), EffectState::Ready);
+        let (state, build) = renderer.prepare_backdrop_effect(&effect);
+        assert_eq!(state, EffectState::Building);
+        build.context("nothing to build")?();
+        assert_eq!(built(&*renderer, &effect), EffectState::Ready);
+        let image = renderer.render_scene_to_image(&scene_of(effect), device_size(64, 64))?;
+        assert_pixel(&image, 32, 32, GREEN);
+        Ok(())
+    }
+}
+
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),

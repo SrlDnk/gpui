@@ -2,8 +2,8 @@ use std::{rc::Rc, sync::Arc, thread::JoinHandle};
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    DevicePixels, EffectEntryPoints, EffectShader, GpuSpecs, PlatformAtlas, Scene, Size,
-    WindowBackgroundAppearance,
+    BackdropEffect, DevicePixels, EffectBuild, EffectEntryPoints, EffectShader, EffectState,
+    GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -214,6 +214,18 @@ impl GraphicsRenderer {
             Self::D3D11(ref renderer) => renderer.prepare_effect_shader(shader, entry_points),
             #[cfg(test)]
             Self::Unrendered => _ = (shader, entry_points),
+        }
+    }
+
+    pub(crate) fn prepare_backdrop_effect(
+        &self,
+        _effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.prepare_backdrop_effect(_effect),
+            #[cfg(test)]
+            Self::Unrendered => (EffectState::unsupported(), None),
         }
     }
 

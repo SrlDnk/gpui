@@ -3,6 +3,6 @@ gpui, gpui_renderer_wgpu: Add `EffectStep::Program`, a draw of a
 `Window::prepare_backdrop_effect` builds what an effect needs in the background
 and says whether it is ready, so that the app can paint something else until
 then or if it fails. What was built from an `EffectProgram` is freed with it.
-Only wgpu with Vulkan does this for now, elsewhere the answer is
+wgpu with Vulkan and Direct3D 11 do this, elsewhere the answer is
 `EffectState::Failed`. A `match` on every kind of `EffectStep` needs an arm for
 the new one.
