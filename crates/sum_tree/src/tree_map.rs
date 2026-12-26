@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{cmp::Ordering, fmt::Debug, sync::Arc};
 
 use crate::{
     Bias, ContextLessSummary, Dimension, Edit, Item, KeyedItem, Node, SeekTarget, SumTree,
@@ -85,9 +85,7 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn extend(&mut self, iter: impl IntoIterator<Item = (K, V)>) {
-        // `SumTree::edit` keeps every item it is given, so drop repeated keys first.
-        let entries: BTreeMap<K, V> = iter.into_iter().collect();
-        let edits: Vec<_> = entries
+        let edits: Vec<_> = iter
             .into_iter()
             .map(|(key, value)| Edit::Insert(MapEntry { key, value }))
             .collect();
@@ -113,6 +111,8 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         removed
     }
 
+    /// Removes the keys from `start` up to but excluding `end`. Does nothing if `end` is before
+    /// `start`.
     pub fn remove_range(&mut self, start: &impl MapSeekTarget<K>, end: &impl MapSeekTarget<K>) {
         let start = MapSeekTargetAdaptor(start);
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
@@ -411,7 +411,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, mem, rc::Rc};
+    use std::{cell::Cell, collections::BTreeMap, mem, rc::Rc};
 
     #[test]
     fn get_and_contains_key_do_not_clone_keys() {
@@ -739,6 +739,27 @@ mod tests {
     }
 
     #[test]
+    fn test_extend_with_repeated_keys() {
+        // Enough entries that an unstable sort would reorder those with equal keys.
+        let entries = (0..100).map(|index| (index % 7, index));
+        for existing in [None, Some((3, 1000)), Some((50, 1000))] {
+            let mut map = TreeMap::default();
+            map.extend(existing);
+            map.extend(entries.clone());
+            let expected = existing
+                .into_iter()
+                .chain(entries.clone())
+                .collect::<BTreeMap<_, _>>();
+            assert!(map.iter().eq(&expected));
+        }
+
+        let mut set = TreeSet::default();
+        set.extend([1, 1]);
+        assert!(set.remove(&1));
+        assert!(!set.contains(&1));
+    }
+
+    #[test]
     fn test_remove_range() {
         let mut map = TreeMap::from_ordered_entries([(1, 'a'), (3, 'b'), (5, 'c')]);
         for (start, end) in [(5, 2), (3, 3), (4, 3), (0, 1), (6, 2), (6, 8)] {
@@ -763,6 +784,21 @@ mod tests {
             map.iter().collect::<Vec<_>>(),
             [(&1, &()), (&3, &()), (&10, &())]
         );
+
+        let map = TreeMap::from_ordered_entries((1..=10).map(|key| (key * 2, ())));
+        for start in 0..=22 {
+            for end in 0..=22 {
+                let mut map = map.clone();
+                map.remove_range(&start, &end);
+                let expected = (1..=10)
+                    .map(|key| key * 2)
+                    .filter(|key| !(start..end).contains(key));
+                assert!(
+                    map.iter().map(|(key, _)| *key).eq(expected),
+                    "{start}..{end}: {map:?}"
+                );
+            }
+        }
     }
 
     #[test]

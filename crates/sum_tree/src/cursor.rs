@@ -1,6 +1,6 @@
 use super::*;
 use heapless::Vec as ArrayVec;
-use std::{cmp::Ordering, mem, sync::Arc};
+use std::{cmp::Ordering, iter::FusedIterator, mem, sync::Arc};
 
 #[derive(Clone)]
 struct StackEntry<'a, T: Item, D> {
@@ -647,6 +647,8 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
         }
     }
 }
+
+impl<T: Item> FusedIterator for Iter<'_, T> {}
 
 impl<'a, 'b, T: Item, D> Iterator for Cursor<'a, 'b, T, D>
 where
