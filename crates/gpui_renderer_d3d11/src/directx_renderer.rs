@@ -15,13 +15,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges,
-    EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla,
-    InstanceBufferRetention, MAX_DAMAGE_REGIONS, MAX_INSTANCE_BUFFER_SIZE, MonochromeSprite,
-    PaintSurface, PaintedFrame, PathCurve, PathPaint, PathScratch, PathTile, PlatformAtlas,
-    PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline,
-    WindowBackgroundAppearance, can_use_depth16, for_each_visible_path_tile_run, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, BackdropEffect, CornerCurve, Corners, Damage, DamageRegion, DevicePixels,
+    Edges, EffectBuild, EffectEntryPoints, EffectShader, EffectState, FrameDamage, FrameTarget,
+    GpuSpecs, Hsla, InstanceBufferRetention, MAX_DAMAGE_REGIONS, MAX_INSTANCE_BUFFER_SIZE,
+    MonochromeSprite, PaintSurface, PaintedFrame, PathCurve, PathPaint, PathScratch, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, can_use_depth16,
+    for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -857,6 +857,14 @@ impl D3D11Renderer {
     /// Compiles a shader on another thread before an effect needs it.
     pub fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
         self.effects.prepare_shader(&shader, entry_points);
+    }
+
+    /// Whether `effect` can be drawn now, and what has to run on another thread until it can.
+    pub fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        self.effects.state(effect)
     }
 
     /// Calls `callback` on another thread when shaders are ready that a frame lacked. The app has to draw again then.

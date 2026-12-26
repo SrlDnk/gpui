@@ -3,15 +3,15 @@
 use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
+    EffectPrograms, EffectSource, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
     PlacedEffect, effect_groups, effect_scissor, effect_steps_read_frame_before_write,
 };
-use std::{rc::Weak, sync};
+use std::rc::Weak;
 
 /// How many frames that draw only a part of the window a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
 
-/// Identifies a shader by the address of its source, which is never freed, or of its [`EffectProgram`].
+/// The [`EffectSource::key`] of a shader.
 type ShaderKey = usize;
 type DrawKey = (
     ShaderKey,
@@ -29,14 +29,9 @@ enum PipelineKey {
     Compute(ComputeKey),
 }
 
-enum ShaderSource {
-    Static(EffectShader),
-    Program(Arc<EffectProgram>),
-}
-
 /// A pipeline that a step runs, with all that it takes to build it on any thread.
 struct WantedPipeline {
-    source: ShaderSource,
+    source: EffectSource,
     key: PipelineKey,
 }
 
@@ -54,8 +49,8 @@ pub(super) struct EffectPipelines {
     computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
     /// What another thread builds.
     building: FxHashSet<PipelineKey>,
-    /// The programs whose addresses the other fields use. The addresses can't be reused before they are dropped here.
-    programs: FxHashMap<ShaderKey, sync::Weak<EffectProgram>>,
+    /// The programs whose addresses the other fields use.
+    programs: EffectPrograms,
 }
 
 struct Upload {
@@ -560,38 +555,30 @@ impl Effects {
                     .format,
             ),
         };
-        let (source, vertex, fragment, blend, area) = match step {
-            EffectStep::Compute { shader, entry, .. } => {
+        let (source, _) = step.shader();
+        let (vertex, fragment, blend, area) = match step {
+            EffectStep::Compute { entry, .. } => {
                 anyhow::ensure!(
                     !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
                     "a compute step can't write the frame or keep an image"
                 );
-                let source = ShaderSource::Static(*shader);
                 let key = PipelineKey::Compute((source.key(), entry, entries));
                 return Ok(WantedPipeline { source, key });
             }
             EffectStep::Draw {
-                shader,
                 vertex,
                 fragment,
                 blend,
                 area,
                 ..
-            } => (ShaderSource::Static(*shader), vertex, fragment, blend, area),
-            EffectStep::Program {
-                program,
+            }
+            | EffectStep::Program {
                 vertex,
                 fragment,
                 blend,
                 area,
                 ..
-            } => (
-                ShaderSource::Program(program.clone()),
-                vertex,
-                fragment,
-                blend,
-                area,
-            ),
+            } => (vertex, fragment, blend, area),
         };
         let target_format = if let Some(format) = offscreen_format {
             anyhow::ensure!(
@@ -680,7 +667,7 @@ impl Effects {
             return (gpui::EffectState::Ready, None);
         }
         missing.retain(|wanted| {
-            pipelines.watch(&wanted.source);
+            pipelines.programs.watch(&wanted.source);
             pipelines.building.insert(wanted.key.clone())
         });
         if missing.is_empty() {
@@ -1257,46 +1244,11 @@ impl Effects {
     }
 }
 
-impl ShaderSource {
-    fn key(&self) -> ShaderKey {
-        match self {
-            Self::Static(shader) => shader.source.as_ptr() as usize,
-            Self::Program(program) => Arc::as_ptr(program) as usize,
-        }
-    }
-
-    fn label(&self) -> &str {
-        match self {
-            Self::Static(shader) => shader.label,
-            Self::Program(program) => &program.label,
-        }
-    }
-
-    fn wgsl(&self, device: &wgpu::Device) -> &str {
-        match self {
-            Self::Static(shader) => match shader.half_source {
-                Some(half) if device.features().contains(wgpu::Features::SHADER_F16) => half,
-                _ => shader.source,
-            },
-            Self::Program(program) => &program.source,
-        }
-    }
-}
-
 impl EffectPipelines {
     fn get(&self, key: &PipelineKey) -> Option<&Result<Pipeline, String>> {
         match key {
             PipelineKey::Draw(key) => self.draws.get(key),
             PipelineKey::Compute(key) => self.computes.get(key),
-        }
-    }
-
-    /// Remembers whose address `source` uses, to drop what is built from it later.
-    fn watch(&mut self, source: &ShaderSource) {
-        if let ShaderSource::Program(program) = source {
-            self.programs
-                .entry(source.key())
-                .or_insert_with(|| Arc::downgrade(program));
         }
     }
 
@@ -1309,15 +1261,10 @@ impl EffectPipelines {
             building,
             programs,
         } = self;
-        programs.retain(|key, program| {
-            let used = program.strong_count() > 0;
-            if !used {
-                modules.remove(key);
-                draws.retain(|draw, _| draw.0 != *key);
-                building
-                    .retain(|wanted| !matches!(wanted, PipelineKey::Draw(draw) if draw.0 == *key));
-            }
-            used
+        programs.release(|key| {
+            modules.remove(&key);
+            draws.retain(|draw, _| draw.0 != key);
+            building.retain(|wanted| !matches!(wanted, PipelineKey::Draw(draw) if draw.0 == key));
         });
     }
 }
@@ -1341,7 +1288,7 @@ impl WantedPipeline {
                 }
             });
         let mut pipelines = pipelines.lock();
-        pipelines.watch(&self.source);
+        pipelines.programs.watch(&self.source);
         pipelines.building.remove(&self.key);
         match self.key {
             PipelineKey::Draw(key) => pipelines.draws.insert(key, pipeline.clone()),
@@ -1360,10 +1307,11 @@ impl WantedPipeline {
             return module.clone();
         }
         let label = self.source.label();
+        let has_half_floats = device.features().contains(wgpu::Features::SHADER_F16);
         let module = checked(device, || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(self.source.wgsl(device).into()),
+                source: wgpu::ShaderSource::Wgsl(self.source.wgsl(has_half_floats).into()),
             })
         })
         .map_err(|error| format!("{label}: {error}"));
@@ -1585,8 +1533,8 @@ fn new_texture(
 mod tests {
     use super::*;
     use gpui::{
-        ContentMask, EffectState, PlatformAtlas as _, PlatformHeadlessRenderer as _, Scene,
-        test_effects,
+        ContentMask, EffectShader, EffectState, PlatformAtlas as _, PlatformHeadlessRenderer as _,
+        Scene, test_effects,
     };
     use std::rc::Rc;
 
@@ -2265,48 +2213,6 @@ mod tests {
         Ok(())
     }
 
-    /// Fills `area` with the color that the fragment shader returns, once per instance and half as wide.
-    fn generated_fill(program: &Arc<EffectProgram>, instances: std::ops::Range<u32>) -> EffectStep {
-        EffectStep::Program {
-            program: program.clone(),
-            vertex: "vertex",
-            fragment: "fragment",
-            bindings: vec![EffectBinding::Uniform(Rc::from([0., 1., 0., 1.]))],
-            target: EffectTarget::Frame,
-            blend: EffectBlend::Replace,
-            vertices: 0..4,
-            instances,
-            area: Some(pixels(0., 0., 64., 64.)),
-        }
-    }
-
-    fn generated(result: &str) -> Arc<EffectProgram> {
-        Arc::new(EffectProgram {
-            label: "generated".into(),
-            source: format!(
-                "
-                @group(0) @binding(0) var<uniform> color: vec4f;
-                @vertex fn vertex(
-                    @builtin(vertex_index) index: u32,
-                    @builtin(instance_index) instance: u32,
-                ) -> @builtin(position) vec4f {{
-                    let x = f32(index & 1u) + f32(instance) - 1.;
-                    return vec4f(x, f32(index >> 1u) * 2. - 1., 0., 1.);
-                }}
-                @fragment fn fragment() -> @location(0) vec4f {{ return {result}; }}
-                "
-            ),
-        })
-    }
-
-    fn effect_of(steps: Vec<EffectStep>) -> BackdropEffect {
-        BackdropEffect {
-            bounds: pixels(0., 0., 64., 64.),
-            textures: Vec::new(),
-            steps,
-        }
-    }
-
     fn scene_of(effect: BackdropEffect) -> Scene {
         let mut scene = Scene::default();
         scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
@@ -2323,8 +2229,8 @@ mod tests {
             renderer.context.clone(),
             renderer.core.target_format,
         );
-        let program = generated("color");
-        let effect = |instances| effect_of(vec![generated_fill(&program, instances)]);
+        let program = test_effects::generated("color");
+        let effect = |instances| test_effects::generated_fill(&program, instances, SIZE);
 
         let (state, build) = renderer.prepare_backdrop_effect(&effect(0..1));
         assert_eq!(state, EffectState::Building);
@@ -2358,40 +2264,12 @@ mod tests {
     }
 
     #[test]
-    fn a_generated_shader_that_is_not_valid_only_fails_its_effect() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let broken = effect_of(vec![generated_fill(&generated("missing"), 0..1)]);
-        let (state, build) = renderer.prepare_backdrop_effect(&broken);
-        assert_eq!(state, EffectState::Building);
-        build.context("nothing to build")?();
-        let (state, build) = renderer.prepare_backdrop_effect(&broken);
-        let EffectState::Failed(reason) = state else {
-            anyhow::bail!("a broken shader is {state:?}");
-        };
-        assert!(reason.starts_with("generated: "), "{reason}");
-        assert!(build.is_none());
-
-        // A step that no renderer accepts fails without a build.
-        let mut without_area = generated_fill(&generated("color"), 0..1);
-        if let EffectStep::Program { area, .. } = &mut without_area {
-            *area = None;
-        }
-        let (state, build) = renderer.prepare_backdrop_effect(&effect_of(vec![without_area]));
-        assert!(matches!(state, EffectState::Failed(_)), "{state:?}");
-        assert!(build.is_none());
-
-        let image = renderer.render_scene_to_image(&scene_of(broken), size())?;
-        assert_eq!(pixel(&image, 16, 32), RED);
-        Ok(())
-    }
-
-    #[test]
     fn a_device_that_other_threads_would_block_builds_nothing_for_them() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let is_gl = renderer.context.adapter.get_info().backend == wgpu::Backend::Gl;
         assert_eq!(renderer.core.effects.builds_in_background, !is_gl);
         renderer.core.effects.builds_in_background = false;
-        let effect = effect_of(vec![generated_fill(&generated("color"), 0..1)]);
+        let effect = test_effects::generated_fill(&test_effects::generated("color"), 0..1, SIZE);
         let (state, build) = renderer.prepare_backdrop_effect(&effect);
         assert_eq!(state, EffectState::unsupported());
         assert!(build.is_none());
@@ -2399,46 +2277,12 @@ mod tests {
     }
 
     #[test]
-    fn an_effect_is_ready_when_the_shaders_of_its_images_are_built_too() -> anyhow::Result<()> {
-        let renderer = WgpuHeadlessRenderer::new()?;
-        let program = generated("color");
-        let mut step = generated_fill(&program, 0..2);
-        if let EffectStep::Program { target, area, .. } = &mut step {
-            *target = EffectTarget::Image;
-            *area = None;
-        }
-        let image = Rc::new(EffectImage {
-            texture: EffectTexture {
-                size: [4, 4],
-                format: EffectFormat::Rgba16Float,
-                mip_levels: 1,
-            },
-            contents: EffectContents::Steps {
-                textures: Vec::new(),
-                steps: vec![step],
-            },
-        });
-        let effect = test_effects::image_over(image, [0., 0., 64., 64.], SIZE);
-        // The draw over the frame is there already, so that only the image lacks something.
-        let drawn = test_effects::image_over(test_effects::green_image(), [0., 0., 64., 64.], SIZE);
-        if let (_, Some(build)) = renderer.prepare_backdrop_effect(&drawn) {
-            build();
-        }
-        let (state, build) = renderer.prepare_backdrop_effect(&effect);
-        assert_eq!(state, EffectState::Building);
-        build.context("nothing to build")?();
-        let (state, _) = renderer.prepare_backdrop_effect(&effect);
-        assert_eq!(state, EffectState::Ready);
-        Ok(())
-    }
-
-    #[test]
     fn what_a_generated_shader_built_goes_with_it() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
-        let program = generated("color");
-        let kept = generated("color.grba");
+        let program = test_effects::generated("color");
+        let kept = test_effects::generated("color.grba");
         for program in [&program, &kept] {
-            let effect = effect_of(vec![generated_fill(program, 0..2)]);
+            let effect = test_effects::generated_fill(program, 0..2, SIZE);
             let (_, build) = renderer.prepare_backdrop_effect(&effect);
             build.context("nothing to build")?();
         }
@@ -2447,7 +2291,6 @@ mod tests {
         let cached = |renderer: &WgpuHeadlessRenderer, shader: usize| {
             let pipelines = renderer.core.effects.pipelines.lock();
             [
-                pipelines.programs.contains_key(&shader),
                 pipelines.modules.contains_key(&shader),
                 pipelines.draws.keys().any(|key| key.0 == shader),
             ]
@@ -2455,11 +2298,11 @@ mod tests {
         let mut empty = Scene::default();
         empty.finish();
         renderer.render_scene_to_image(&empty, size())?;
-        assert_eq!(cached(&renderer, shader), [true; 3]);
+        assert_eq!(cached(&renderer, shader), [true; 2]);
         drop(program);
         renderer.render_scene_to_image(&empty, size())?;
-        assert_eq!(cached(&renderer, shader), [false; 3]);
-        assert_eq!(cached(&renderer, kept_shader), [true; 3]);
+        assert_eq!(cached(&renderer, shader), [false; 2]);
+        assert_eq!(cached(&renderer, kept_shader), [true; 2]);
         Ok(())
     }
 

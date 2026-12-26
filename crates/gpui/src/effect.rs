@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
+use gpui_util::collections::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
@@ -91,6 +92,70 @@ pub enum EffectEntryPoints {
     },
     /// The function of an [`EffectStep::Compute`].
     Compute(&'static str),
+}
+
+/// The shader module of a step, for the caches of renderers.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum EffectSource {
+    Shader(EffectShader),
+    Program(Arc<EffectProgram>),
+}
+
+impl EffectSource {
+    /// The address that stands for the module. A shader's source is never freed, but a cache that keeps the key of a
+    /// program has to watch it with [`EffectPrograms`].
+    pub fn key(&self) -> usize {
+        match self {
+            Self::Shader(shader) => shader.source.as_ptr() as usize,
+            Self::Program(program) => Arc::as_ptr(program) as usize,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Shader(shader) => shader.label,
+            Self::Program(program) => &program.label,
+        }
+    }
+
+    /// The WGSL for a GPU that has or lacks 16-bit floats in shaders.
+    pub fn wgsl(&self, has_half_floats: bool) -> &str {
+        match self {
+            Self::Shader(shader) => match shader.half_source {
+                Some(half) if has_half_floats => half,
+                _ => shader.source,
+            },
+            Self::Program(program) => &program.source,
+        }
+    }
+}
+
+/// The programs whose addresses a renderer's cache uses as keys. While one is watched, no other gets its address.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct EffectPrograms(FxHashMap<usize, sync::Weak<EffectProgram>>);
+
+impl EffectPrograms {
+    /// Has [`Self::release`] tell when the program behind `source` is gone. A shader never goes.
+    pub fn watch(&mut self, source: &EffectSource) {
+        if let EffectSource::Program(program) = source {
+            self.0
+                .entry(source.key())
+                .or_insert_with(|| Arc::downgrade(program));
+        }
+    }
+
+    /// Calls `forget` with the key of each program that is gone since the last call.
+    pub fn release(&mut self, mut forget: impl FnMut(usize)) {
+        self.0.retain(|key, program| {
+            let used = program.strong_count() > 0;
+            if !used {
+                forget(*key);
+            }
+            used
+        });
+    }
 }
 
 /// The format of an [`EffectTexture`].
@@ -292,6 +357,35 @@ pub enum EffectStep {
 }
 
 impl EffectStep {
+    /// What the step runs.
+    #[doc(hidden)]
+    pub fn shader(&self) -> (EffectSource, EffectEntryPoints) {
+        match self {
+            Self::Compute { shader, entry, .. } => (
+                EffectSource::Shader(*shader),
+                EffectEntryPoints::Compute(entry),
+            ),
+            Self::Draw {
+                shader,
+                vertex,
+                fragment,
+                ..
+            } => (
+                EffectSource::Shader(*shader),
+                EffectEntryPoints::Draw { vertex, fragment },
+            ),
+            Self::Program {
+                program,
+                vertex,
+                fragment,
+                ..
+            } => (
+                EffectSource::Program(program.clone()),
+                EffectEntryPoints::Draw { vertex, fragment },
+            ),
+        }
+    }
+
     /// What the step writes.
     pub fn target(&self) -> EffectTarget {
         match self {
@@ -786,6 +880,76 @@ pub mod test_effects {
                 draw_over(COPY, area, frame_size, EffectBinding::Texture(0)),
             ],
         }
+    }
+
+    /// A generated shader that fills the target with what `result` says, a WGSL expression that can use the uniform
+    /// `color`. Each instance covers half of the width, from the left to the right.
+    pub fn generated(result: &str) -> Arc<EffectProgram> {
+        Arc::new(EffectProgram {
+            label: "generated".into(),
+            source: format!(
+                "
+                @group(0) @binding(0) var<uniform> color: vec4f;
+                @vertex fn vertex(
+                    @builtin(vertex_index) index: u32,
+                    @builtin(instance_index) instance: u32,
+                ) -> @builtin(position) vec4f {{
+                    let x = f32(index & 1u) + f32(instance) - 1.;
+                    return vec4f(x, f32(index >> 1u) * 2. - 1., 0., 1.);
+                }}
+                @fragment fn fragment() -> @location(0) vec4f {{ return {result}; }}
+                "
+            ),
+        })
+    }
+
+    /// Draws `instances` of a [`generated`] shader over a frame of `frame_size`, with green as the uniform `color`.
+    pub fn generated_fill(
+        program: &Arc<EffectProgram>,
+        instances: Range<u32>,
+        frame_size: [u32; 2],
+    ) -> BackdropEffect {
+        let [width, height] = frame_size.map(|side| side as f32);
+        let bounds = pixels(0., 0., width, height);
+        BackdropEffect {
+            bounds,
+            textures: Vec::new(),
+            steps: vec![EffectStep::Program {
+                program: program.clone(),
+                vertex: "vertex",
+                fragment: "fragment",
+                bindings: vec![EffectBinding::Uniform(Rc::from([0., 1., 0., 1.]))],
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                instances,
+                area: Some(bounds),
+            }],
+        }
+    }
+
+    /// An image of `format` that `instances` of a [`generated`] shader fill.
+    pub fn generated_image(
+        program: &Arc<EffectProgram>,
+        instances: Range<u32>,
+        format: EffectFormat,
+    ) -> Rc<EffectImage> {
+        let mut steps = generated_fill(program, instances, [4, 4]).steps;
+        if let [EffectStep::Program { target, area, .. }] = steps.as_mut_slice() {
+            *target = EffectTarget::Image;
+            *area = None;
+        }
+        Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [4, 4],
+                format,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Steps {
+                textures: Vec::new(),
+                steps,
+            },
+        })
     }
 
     /// An image that a step fills with green.

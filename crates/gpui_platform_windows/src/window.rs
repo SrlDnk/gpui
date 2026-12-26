@@ -1729,6 +1729,13 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().supports_backdrop_effects()
     }
 
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        self.state.renderer.borrow().prepare_backdrop_effect(effect)
+    }
+
     fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
         self.state
             .renderer
@@ -3364,6 +3371,88 @@ pub(crate) mod tests {
                 );
                 ensure!(!window.state.renderer.borrow().holds_frame());
                 ensure!(window.state.renderer.borrow().supports_backdrop_effects());
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_draws_again_when_its_generated_shader_is_ready() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{
+            AppContext, EffectProgram, EffectState, IntoElement, Styled, WindowBounds,
+            WindowOptions, canvas, test_effects,
+        };
+        use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+
+        /// Paints an effect when it is ready, and notes each answer.
+        struct Fill {
+            program: Arc<EffectProgram>,
+            states: Rc<RefCell<Vec<EffectState>>>,
+        }
+
+        impl gpui::Render for Fill {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let (program, states) = (self.program.clone(), self.states.clone());
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let size = bounds.scale(window.scale_factor()).size;
+                        let size = [size.width, size.height].map(|side| side.as_f32() as u32);
+                        let effect = test_effects::generated_fill(&program, 0..2, size);
+                        let state = window.prepare_backdrop_effect(&effect, cx);
+                        if state == EffectState::Ready {
+                            window.paint_backdrop_effect(Rc::new(effect));
+                        }
+                        states.borrow_mut().push(state);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let states = Rc::new(RefCell::new(Vec::new()));
+                let fill = Fill {
+                    program: test_effects::generated("color"),
+                    states: states.clone(),
+                };
+                let options = WindowOptions {
+                    focus: false,
+                    inactive_frame_interval: None,
+                    ..Default::default()
+                };
+                let handle = cx.open_window(options, |_, cx| cx.new(|_| fill)).await?;
+                let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                let window = platform.window_for_test(hwnd).context("missing window")?;
+                ensure!(
+                    states.borrow().first() == Some(&EffectState::Building),
+                    "the first frame waited for the shader: {states:?}"
+                );
+                for _ in 0..3000 {
+                    if states.borrow().last() == Some(&EffectState::Ready) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                ensure!(
+                    states.borrow().last() == Some(&EffectState::Ready),
+                    "the window did not draw again when the shader was ready: {states:?}"
+                );
+                let renderer = window.state.renderer.borrow();
+                ensure!(!renderer.holds_frame() && renderer.supports_backdrop_effects());
                 Ok(())
             },
         )?

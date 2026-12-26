@@ -10771,8 +10771,8 @@ impl Window {
     /// answer is [`EffectState::Ready`]: an effect that is painted earlier is built while the window waits.
     ///
     /// Everything that is built stays for later effects, in all windows. Other numbers, sizes and images of the same
-    /// format need nothing new. After a lost device the effect is built again. Only the renderer for Vulkan builds effects
-    /// in the background, the others answer [`EffectState::Failed`].
+    /// format need nothing new. After a lost device the effect is built again. Only the renderers for Vulkan and
+    /// Direct3D build effects in the background, the others answer [`EffectState::Failed`].
     pub fn prepare_backdrop_effect(&self, effect: &BackdropEffect, cx: &App) -> EffectState {
         let (state, build) = self.platform_window.prepare_backdrop_effect(effect);
         if let Some(build) = build {

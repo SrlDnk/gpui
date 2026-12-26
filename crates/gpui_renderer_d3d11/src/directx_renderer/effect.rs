@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    BackdropEffect, Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents,
-    EffectEntryPoints, EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget,
-    EffectTexture, EffectTexturePool, PaintCustom, PlacedEffect, ScaledPixels, Scene,
-    effect_scissor,
+    BackdropEffect, Bounds, DamageRegion, EffectBinding, EffectBlend, EffectBuild, EffectContents,
+    EffectEntryPoints, EffectFormat, EffectImage, EffectPrograms, EffectShader, EffectSource,
+    EffectState, EffectStep, EffectTarget, EffectTexture, EffectTexturePool, PaintCustom,
+    PlacedEffect, ScaledPixels, Scene, effect_scissor,
 };
 use windows::Win32::Graphics::{
     Direct3D::{
@@ -56,19 +56,24 @@ pub(super) struct Effects {
     waits_since: Option<Instant>,
     /// Exists while effects of the last frame that had any lack shaders, and is set once those are compiled.
     ready: Option<Arc<AtomicBool>>,
-    /// Whether a shader that the current frame needs can't run.
+    /// Whether a shader that the current frame needs can't run, other than a generated one.
     has_broken_shader: bool,
     /// The last frame lacks effects whose shaders weren't ready.
     incomplete: bool,
     on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     reported: Vec<String>,
     programs: HashMap<Program, Option<Shaders>>,
+    /// The generated shaders in `programs`.
+    generated: EffectPrograms,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
     pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
     images: HashMap<*const EffectImage, CachedImage>,
     buffers: Vec<PooledBuffer>,
 }
+
+/// What a step runs.
+type Wanted = (EffectSource, EffectEntryPoints);
 
 #[derive(Clone)]
 enum Shaders {
@@ -186,6 +191,7 @@ impl Effects {
             on_ready: None,
             reported: Vec::new(),
             programs: HashMap::new(),
+            generated: EffectPrograms::default(),
             fixed: None,
             snapshot: None,
             pool: EffectTexturePool::default(),
@@ -237,8 +243,32 @@ impl Effects {
     /// Has a shader compiled that a later frame will need.
     pub(super) fn prepare_shader(&self, shader: &EffectShader, entry_points: EffectEntryPoints) {
         if self.supported {
-            COMPILER.prepare(Program::new(shader, entry_points), shader);
+            let source = EffectSource::Shader(*shader);
+            COMPILER.prepare(Program::new(&source, entry_points), &source);
         }
+    }
+
+    /// Whether everything that `effect` runs is compiled, and how to wait for what isn't.
+    pub(super) fn state(&self, effect: &BackdropEffect) -> (EffectState, Option<EffectBuild>) {
+        if !self.supported {
+            return (EffectState::unsupported(), None);
+        }
+        let failed = |error: String| (EffectState::Failed(error.into()), None);
+        let mut wanted = Vec::with_capacity(effect.steps.len());
+        if let Err(error) = self.collect_wanted(&effect.textures, &effect.steps, None, &mut wanted)
+        {
+            return failed(format!("{error:#}"));
+        }
+        let (state, build) = COMPILER.build(&wanted);
+        if state == EffectState::Ready {
+            for (source, entry_points) in &wanted {
+                let program = Program::new(source, *entry_points);
+                if matches!(self.programs.get(&program), Some(None)) {
+                    return failed(cant_run(source, *entry_points));
+                }
+            }
+        }
+        (state, build)
     }
 
     /// Whether the last frame lacks effects that can be drawn soon.
@@ -269,6 +299,7 @@ impl Effects {
         scene: &Scene,
         frame: &Frame<'_>,
     ) -> Result<(Vec<bool>, bool)> {
+        self.release_programs();
         let has_effects = scene.customs.iter().any(|custom| custom.effect().is_some());
         if !has_effects && self.pool.frame() == 0 {
             return Ok((Vec::new(), false));
@@ -292,6 +323,9 @@ impl Effects {
         self.has_broken_shader = false;
         let (mut visible, mut drawable, mut reads_frame) = (false, false, false);
         let mut lacks_part_of_group = false;
+        // An app knows from `state` whether a generated shader can be drawn. Only the other effects decide whether it
+        // has to do without effects.
+        let (mut decides, mut lacks_shaders) = (false, false);
         let mut runs = Vec::with_capacity(scene.customs.len());
         for custom in &scene.customs {
             let Some(placed) = custom.effect() else {
@@ -304,7 +338,12 @@ impl Effects {
             }
             visible = true;
             let effect = &placed.effect;
-            let ready = match self.prepare(device, &effect.textures, &effect.steps, None) {
+            let mut wanted = Vec::with_capacity(effect.steps.len());
+            let checked = self.collect_wanted(&effect.textures, &effect.steps, None, &mut wanted);
+            let is_generated = |(source, _): &Wanted| matches!(source, EffectSource::Program(_));
+            let is_fixed = !wanted.iter().any(is_generated);
+            decides |= is_fixed;
+            let ready = match checked.and_then(|()| self.prepare(device, &wanted)) {
                 Ok(ready) => ready,
                 Err(error) => {
                     self.report(format!("{error:#}"));
@@ -312,7 +351,8 @@ impl Effects {
                     continue;
                 }
             };
-            drawable |= ready;
+            drawable |= ready && is_fixed;
+            lacks_shaders |= !ready && is_fixed;
             self.incomplete |= !ready;
             // A kept image joins the effects around a group. A frame with only some of them shows a hole, or the
             // group without its mask or opacity.
@@ -326,7 +366,9 @@ impl Effects {
             return Ok((runs, false));
         }
         if !self.incomplete {
-            self.ready = None;
+            if decides {
+                self.ready = None;
+            }
         } else if self
             .ready
             .as_ref()
@@ -348,9 +390,12 @@ impl Effects {
             self.waits_since = Some(since);
             since.elapsed() < LONGEST_WAIT
         };
-        self.refused = !waits
-            && (lacks_part_of_group || !drawable && (self.incomplete || self.has_broken_shader));
-        let holds_frame = waits || self.refused && was_supported && !self.waits_for_shaders;
+        if decides {
+            self.refused = !waits
+                && (lacks_part_of_group || !drawable && (lacks_shaders || self.has_broken_shader));
+        }
+        let holds_frame =
+            waits || decides && self.refused && was_supported && !self.waits_for_shaders;
         if reads_frame {
             self.ensure_snapshot(device, frame.texture)?;
         } else if !scene
@@ -362,6 +407,14 @@ impl Effects {
             self.snapshot = None;
         }
         Ok((runs, holds_frame))
+    }
+
+    /// Forgets the generated shaders that are gone.
+    fn release_programs(&mut self) {
+        COMPILER.release_programs();
+        let programs = &mut self.programs;
+        self.generated
+            .release(|source| programs.retain(|program, _| program.source != source));
     }
 
     fn release_unused(&mut self, has_effects: bool) {
@@ -380,22 +433,29 @@ impl Effects {
         }
     }
 
-    /// Checks `steps` and creates the shaders that they need. Returns false while some are being compiled.
-    fn prepare(
-        &mut self,
-        device: &ID3D11Device,
+    /// Creates the shaders in `wanted`. Returns false while some are being compiled.
+    fn prepare(&mut self, device: &ID3D11Device, wanted: &[Wanted]) -> Result<bool> {
+        let mut ready = true;
+        for (source, entry_points) in wanted {
+            ready &= self.shaders(device, source, *entry_points)?.is_some();
+        }
+        Ok(ready)
+    }
+
+    /// Checks `steps` and adds what they run to `wanted`, also for the images that they need and that aren't drawn yet.
+    fn collect_wanted(
+        &self,
         textures: &[EffectTexture],
         steps: &[EffectStep],
         image: Option<EffectTexture>,
-    ) -> Result<bool> {
+        wanted: &mut Vec<Wanted>,
+    ) -> Result<()> {
         for texture in textures {
             texture.validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
         }
-        let mut ready = true;
         for step in steps {
             check_step(step, textures, image)?;
-            let (shader, entry_points) = entry_points(step)?;
-            ready &= self.shaders(device, shader, entry_points)?.is_some();
+            wanted.push(step.shader());
             for binding in step.bindings() {
                 let EffectBinding::Image(image) = binding else {
                     continue;
@@ -412,52 +472,53 @@ impl Effects {
                             && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
                         "an effect image can't use the frame"
                     );
-                    ready &= self.prepare(device, textures, steps, Some(image.texture))?;
+                    self.collect_wanted(textures, steps, Some(image.texture), wanted)?;
                 }
             }
         }
-        Ok(ready)
+        Ok(())
     }
 
     /// Returns the shaders of a step, or `None` while they are being compiled.
     fn shaders(
         &mut self,
         device: &ID3D11Device,
-        shader: &EffectShader,
+        source: &EffectSource,
         entry_points: EffectEntryPoints,
     ) -> Result<Option<Shaders>> {
-        let program = Program::new(shader, entry_points);
+        let program = Program::new(source, entry_points);
+        let is_fixed = matches!(source, EffectSource::Shader(_));
         if let Some(shaders) = self.programs.get(&program) {
             return match shaders {
                 Some(shaders) => Ok(Some(shaders.clone())),
                 None => {
-                    self.has_broken_shader = true;
-                    anyhow::bail!("{}: {entry_points:?} can't run", shader.label)
+                    self.has_broken_shader |= is_fixed;
+                    anyhow::bail!(cant_run(source, entry_points))
                 }
             };
         }
         let compiled = if self.waits_for_shaders {
-            COMPILER.wait(program, shader)
+            COMPILER.wait(program, source)
         } else {
-            match COMPILER.get(program, shader) {
+            match COMPILER.get(program, source) {
                 Some(compiled) => compiled,
                 None => return Ok(None),
             }
         };
         let created = match compiled.as_ref() {
             Ok(bytecode) => create_shaders(device, bytecode)
-                .with_context(|| format!("{}: {entry_points:?}", shader.label)),
+                .with_context(|| format!("{}: {entry_points:?}", source.label())),
             Err(error) => Err(anyhow::anyhow!("{error}")),
         };
+        self.generated.watch(source);
         self.programs
             .insert(program, created.as_ref().ok().cloned());
         match created {
             Ok(shaders) => Ok(Some(shaders)),
             Err(error) => {
-                self.has_broken_shader = true;
+                self.has_broken_shader |= is_fixed;
                 // The effect fails with a shorter message from now on.
-                self.reported
-                    .push(format!("{}: {entry_points:?} can't run", shader.label));
+                self.reported.push(cant_run(source, entry_points));
                 Err(error)
             }
         }
@@ -553,6 +614,11 @@ impl Effects {
             match step {
                 EffectStep::Compute { .. } => self.compute(device, context, step, &sources)?,
                 EffectStep::Draw {
+                    target: EffectTarget::Frame,
+                    area,
+                    ..
+                }
+                | EffectStep::Program {
                     target: EffectTarget::Frame,
                     area,
                     ..
@@ -675,17 +741,13 @@ impl Effects {
         sources: &Sources<'_>,
     ) -> Result<()> {
         let EffectStep::Compute {
-            shader,
-            entry,
-            workgroups: [x, y],
-            ..
+            workgroups: [x, y], ..
         } = step
         else {
             anyhow::bail!("not a compute step");
         };
-        let Some(Shaders::Compute(shader)) =
-            self.shaders(device, shader, EffectEntryPoints::Compute(entry))?
-        else {
+        let (source, entry_points) = step.shader();
+        let Some(Shaders::Compute(shader)) = self.shaders(device, &source, entry_points)? else {
             anyhow::bail!("the shader isn't ready");
         };
         let resources = self.resolve_all(device, context, step, sources)?;
@@ -729,7 +791,9 @@ impl Effects {
         step: &EffectStep,
         sources: &Sources<'_>,
     ) -> Result<()> {
-        let EffectStep::Draw { target, area, .. } = step else {
+        let (EffectStep::Draw { target, area, .. } | EffectStep::Program { target, area, .. }) =
+            step
+        else {
             anyhow::bail!("not a draw");
         };
         let (texture, mip) = match *target {
@@ -784,21 +848,27 @@ impl Effects {
         [width, height]: [u32; 2],
         scissors: &[DamageRegion],
     ) -> Result<()> {
-        let EffectStep::Draw {
-            blend, vertices, ..
-        } = step
-        else {
-            anyhow::bail!("not a draw");
+        let (blend, vertices, instances) = match step {
+            EffectStep::Draw {
+                blend, vertices, ..
+            } => (blend, vertices, 0..1),
+            EffectStep::Program {
+                blend,
+                vertices,
+                instances,
+                ..
+            } => (blend, vertices, instances.clone()),
+            EffectStep::Compute { .. } => anyhow::bail!("not a draw"),
         };
-        let (shader, entry_points) = entry_points(step)?;
-        let Some(Shaders::Draw(vertex, fragment)) = self.shaders(device, shader, entry_points)?
+        let (source, entry_points) = step.shader();
+        let Some(Shaders::Draw(vertex, fragment)) = self.shaders(device, &source, entry_points)?
         else {
             anyhow::bail!("the shader isn't ready");
         };
         anyhow::ensure!(target.is_some(), "can't draw to this format");
         let fixed = self.fixed(device)?;
         let resources = self.resolve_all(device, context, step, sources)?;
-        let constants = self.constants(device, context, [vertices.start, 0, 0])?;
+        let constants = self.constants(device, context, [vertices.start, instances.start, 0])?;
         let blend = match blend {
             EffectBlend::Replace => &fixed.replace,
             EffectBlend::SourceOver => &fixed.source_over,
@@ -846,7 +916,12 @@ impl Effects {
             }
             for scissor in scissors {
                 context.RSSetScissorRects(Some(&[rect(*scissor)]));
-                context.Draw(vertices.len() as u32, vertices.start);
+                context.DrawInstanced(
+                    vertices.len() as u32,
+                    instances.len() as u32,
+                    vertices.start,
+                    instances.start,
+                );
             }
             let unbound = vec![None; resources.len()];
             context.VSSetShaderResources(0, Some(&unbound));
@@ -1192,19 +1267,9 @@ impl FixedState {
     }
 }
 
-fn entry_points(step: &EffectStep) -> Result<(&EffectShader, EffectEntryPoints)> {
-    Ok(match step {
-        EffectStep::Compute { shader, entry, .. } => (shader, EffectEntryPoints::Compute(entry)),
-        EffectStep::Draw {
-            shader,
-            vertex,
-            fragment,
-            ..
-        } => (shader, EffectEntryPoints::Draw { vertex, fragment }),
-        EffectStep::Program { .. } => {
-            anyhow::bail!("this renderer doesn't draw generated shaders")
-        }
-    })
+/// Says why a shader is skipped that was compiled, or that failed before.
+fn cant_run(source: &EffectSource, entry_points: EffectEntryPoints) -> String {
+    format!("{}: {entry_points:?} can't run", source.label())
 }
 
 fn create_shaders(device: &ID3D11Device, bytecode: &Bytecode) -> Result<Shaders> {
@@ -2254,6 +2319,146 @@ mod tests {
                 assert!((126..=129).contains(&channel), "{is_cleared}: {channel}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_generated_shader_is_compiled_once_and_draws_its_instances() -> Result<()> {
+        let mut renderers = [test_renderer(64, 64)?, test_renderer(64, 64)?];
+        let program = test_effects::generated("color");
+        let effect = |instances| test_effects::generated_fill(&program, instances, SIZE);
+        let (state, build) = renderers[0].prepare_backdrop_effect(&effect(0..1));
+        assert_eq!(state, EffectState::Building);
+        let build = build.context("nothing to wait for")?;
+        // Nobody else waits for it, in this window or another one.
+        for renderer in &renderers {
+            let (state, build) = renderer.prepare_backdrop_effect(&effect(0..1));
+            assert!(!matches!(state, EffectState::Failed(_)), "{state:?}");
+            assert!(build.is_none());
+        }
+        std::thread::spawn(build)
+            .join()
+            .map_err(|_| anyhow::anyhow!("waiting failed"))?;
+        for renderer in &mut renderers {
+            renderer.effects.waits_for_shaders = false;
+            let (state, build) = renderer.prepare_backdrop_effect(&effect(0..2));
+            assert_eq!(state, EffectState::Ready);
+            assert!(build.is_none());
+            for (instances, expected) in [
+                (0..1, [GREEN, RED]),
+                (0..2, [GREEN, GREEN]),
+                (1..2, [RED, GREEN]),
+                (0..0, [RED, RED]),
+            ] {
+                let image = render(renderer, &scene([effect(instances)]))?;
+                assert_eq!([16, 48].map(|x| pixel(&image, x, 32)), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_generated_shader_does_not_turn_the_other_effects_off() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        renderer.effects.waits_for_shaders = false;
+        let (sender, ready) = std::sync::mpsc::channel();
+        renderer.on_effects_ready(Arc::new(move || _ = sender.send(())));
+        let fill =
+            |result| test_effects::generated_fill(&test_effects::generated(result), 0..2, SIZE);
+
+        // The app should have asked first. It gets a frame without the effect, and later another one.
+        let late = scene([fill("color")]);
+        let image = render(&mut renderer, &late)?;
+        assert!(!renderer.holds_frame() && renderer.supports_backdrop_effects());
+        assert!(renderer.effects.incomplete());
+        assert_eq!(pixel(&image, 32, 32), RED);
+        ready.recv()?;
+        let image = render(&mut renderer, &late)?;
+        assert!(!renderer.effects.incomplete());
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+
+        let broken = scene([fill("missing")]);
+        renderer.render(&broken, CLEAR)?;
+        ready.recv()?;
+        let image = render(&mut renderer, &broken)?;
+        assert!(!renderer.holds_frame() && renderer.supports_backdrop_effects());
+        assert_eq!(pixel(&image, 32, 32), RED);
+
+        // It doesn't turn them on either.
+        let inversion = test_effects::inversion([0., 0., 32., 64.], SIZE);
+        let glass = scene([with_new_shaders(inversion, |_| "fn".to_owned())]);
+        renderer.render(&glass, CLEAR)?;
+        ready.recv()?;
+        renderer.render(&glass, CLEAR)?;
+        assert!(!renderer.supports_backdrop_effects());
+        let image = render(&mut renderer, &late)?;
+        assert!(!renderer.holds_frame() && !renderer.supports_backdrop_effects());
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn a_generated_shader_does_not_speak_for_the_other_effects() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let (sender, ready) = std::sync::mpsc::channel();
+        renderer.on_effects_ready(Arc::new(move || _ = sender.send(())));
+        let [color, missing] = ["color", "missing"].map(test_effects::generated);
+        let fill = |program| test_effects::generated_fill(program, 0..2, SIZE);
+        for program in [&color, &missing] {
+            let (_, build) = renderer.prepare_backdrop_effect(&fill(program));
+            build.context("nothing to wait for")?();
+        }
+        renderer.effects.waits_for_shaders = false;
+
+        // Glass can't be drawn yet, although the shader below it can.
+        let inversion = || test_effects::inversion([0., 0., 32., 64.], SIZE);
+        let glass = with_new_shaders(inversion(), str::to_owned);
+        let both = scene([fill(&color), glass]);
+        renderer.render(&both, CLEAR)?;
+        assert!(renderer.holds_frame());
+        // The app hears when it can, also if it drew the shader alone until then.
+        render(&mut renderer, &scene([fill(&color)]))?;
+        assert!(!renderer.holds_frame());
+        ready.recv()?;
+        assert!(renderer.supports_backdrop_effects());
+        let image = render(&mut renderer, &both)?;
+        assert!(!renderer.holds_frame() && renderer.supports_backdrop_effects());
+        assert_eq!([16, 48].map(|x| pixel(&image, x, 32)), [MAGENTA, GREEN]);
+
+        // A step that no renderer accepts isn't a broken shader, also not beside one.
+        let mut without_area = inversion();
+        if let [EffectStep::Draw { area, .. }] = without_area.steps.as_mut_slice() {
+            *area = None;
+        }
+        render(&mut renderer, &scene([without_area, fill(&missing)]))?;
+        assert!(!renderer.holds_frame() && renderer.supports_backdrop_effects());
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_generated_shader_compiled_goes_with_it() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let [program, kept] = ["color", "color.grba"].map(test_effects::generated);
+        let [gone, stays] = [&program, &kept].map(|program| Arc::as_ptr(program) as usize);
+        for program in [&program, &kept] {
+            render(
+                &mut renderer,
+                &scene([test_effects::generated_fill(program, 0..2, SIZE)]),
+            )?;
+        }
+        let known = |renderer: &D3D11Renderer, source: usize| {
+            let mut programs = renderer.effects.programs.keys();
+            (
+                COMPILER.knows(source),
+                programs.any(|program| program.source == source),
+            )
+        };
+        render(&mut renderer, &scene([]))?;
+        assert_eq!(known(&renderer, gone), (true, true));
+        drop(program);
+        render(&mut renderer, &scene([]))?;
+        assert_eq!(known(&renderer, gone), (false, false));
+        assert_eq!(known(&renderer, stays), (true, true));
         Ok(())
     }
 

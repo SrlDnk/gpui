@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
-use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
+use gpui::{BackdropEffect, DevicePixels, EffectBuild, EffectState, PlatformAtlas, Scene, Size};
 
 use crate::FontRenderingParams;
 use crate::directx_devices::DirectXDevices;
@@ -83,6 +83,13 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
 
     fn supports_backdrop_effects(&self) -> bool {
         self.renderer.supports_backdrop_effects()
+    }
+
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        self.renderer.prepare_backdrop_effect(effect)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
