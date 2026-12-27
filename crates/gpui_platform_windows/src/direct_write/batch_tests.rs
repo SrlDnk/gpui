@@ -12,7 +12,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXTURE_CLEARTYPE_3x1,
 };
 
-use super::{DirectWriteTextSystem, LINE_SCRATCH};
+use super::{DirectWriteTextSystem, LINE_SCRATCH, has_paint_graphs};
 
 fn lay_out(
     system: &DirectWriteTextSystem,
@@ -128,6 +128,21 @@ fn windows_font(file: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(format!("{folder}\\Fonts\\{file}"))?)
 }
 
+/// The emoji font of Windows with only its flat layers, as Windows 10 has it. DirectWrite doesn't
+/// draw the paint graphs that it has on Windows 11.
+fn emoji_font_with_layers() -> Result<Vec<u8>> {
+    let mut font = windows_font("seguiemj.ttf")?;
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let colr = font[12..]
+        .chunks_exact(16)
+        .take(count)
+        .find(|record| record.starts_with(b"COLR"))
+        .context("no color glyphs")?;
+    let offset = u32::from_be_bytes([colr[8], colr[9], colr[10], colr[11]]) as usize;
+    font[offset..offset + 2].fill(0);
+    Ok(font)
+}
+
 #[test]
 fn every_emoji_looks_the_same_alone_and_in_a_batch() -> Result<()> {
     let ranges = [
@@ -145,7 +160,7 @@ fn every_emoji_looks_the_same_alone_and_in_a_batch() -> Result<()> {
         emoji.extend([symbol, '\u{fe0f}']);
     }
     emoji.push_str("👍🏻👍🏽👍🏿👨‍👩‍👧‍👦👩🏽‍🚀🧑‍🤝‍🧑🏳️‍🌈🏴‍☠️❤️‍🔥👁️‍🗨️🐻‍❄️");
-    let segoe = windows_font("seguiemj.ttf")?;
+    let segoe = emoji_font_with_layers()?;
     for font_size in [14.0, 21.0, 33.7, 60.0] {
         let drawn = compare("Segoe UI Emoji", &segoe, font_size, &emoji)?;
         assert!(drawn > 1000, "only {drawn} emoji were drawn");
@@ -250,6 +265,7 @@ fn lines_of_known_words_are_skipped() -> Result<()> {
 #[test]
 fn all_layers_of_emoji_are_rasterized_in_one_run() -> Result<()> {
     let system = DirectWriteTextSystem::new()?;
+    system.add_fonts(vec![Cow::Owned(emoji_font_with_layers()?)])?;
     let font_id = system.font_id(&font("Segoe UI Emoji"))?;
     // The layers of one emoji, and of emoji with different shapes.
     for text in ["😀", "➖📏🗼🍕"] {
@@ -267,6 +283,20 @@ fn all_layers_of_emoji_are_rasterized_in_one_run() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn emoji_with_paint_graphs_get_no_batch() -> Result<()> {
+    let system = DirectWriteTextSystem::new()?;
+    system.add_fonts(vec![Cow::Owned(windows_font("seguiemj.ttf")?)])?;
+    let font_id = system.font_id(&font("Segoe UI Emoji"))?;
+    // Before Windows 11, the font has only flat layers.
+    if has_paint_graphs(&system.state.read().fonts[font_id.0].font_face) {
+        for params in requests(&lay_out(&system, font_id, 28.0, "➖📏🗼🍕"), 1.0) {
+            assert_eq!(batch_bounds(&system, &params)?, None);
+        }
+    }
+    Ok(())
+}
+
 fn params_have_layers(system: &DirectWriteTextSystem, params: &RenderGlyphParams) -> Result<()> {
     let state = system.state.read();
     let layers = state.color_layers(&system.components, params)?;
@@ -277,8 +307,9 @@ fn params_have_layers(system: &DirectWriteTextSystem, params: &RenderGlyphParams
 #[test]
 fn drawing_a_glyph_rasterizes_its_batch() -> Result<()> {
     let system = DirectWriteTextSystem::new()?;
-    let font_id = system.font_id(&font("Segoe UI"))?;
-    for text in ["xyz", "😀🍕"] {
+    system.add_fonts(vec![Cow::Owned(emoji_font_with_layers()?)])?;
+    for (family, text) in [("Segoe UI", "xyz"), ("Segoe UI Emoji", "😀🍕")] {
+        let font_id = system.font_id(&font(family))?;
         let glyphs = requests(&lay_out(&system, font_id, 19.0, text), 1.5);
         system.glyph_raster_bounds(&glyphs[0])?;
         let last = &glyphs[glyphs.len() - 1];

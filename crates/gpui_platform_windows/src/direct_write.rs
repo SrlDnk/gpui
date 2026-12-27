@@ -1,4 +1,3 @@
-mod colr_v1;
 mod d2d_color_glyph;
 mod fallback_fonts;
 mod glyph_batches;
@@ -27,7 +26,6 @@ use anyhow::{Context, Result};
 use gpui_util::{
     ResultExt,
     collections::{FxHashMap, FxHashSet},
-    defer,
     font_data_cache::FontDataCache,
     maybe,
 };
@@ -1585,7 +1583,12 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Option<IDWriteGlyphRunAnalysis>> {
-        if self.fonts.get(params.font_id.0).is_none() || checked_em_size(params).is_none() {
+        let Some(font) = self.fonts.get(params.font_id.0) else {
+            return Ok(None);
+        };
+        // `render_paint_graph` draws the glyphs of a font with paint graphs, not DirectWrite.
+        if checked_em_size(params).is_none() || params.is_emoji && has_paint_graphs(&font.font_face)
+        {
             return Ok(None);
         }
         let batch = self.glyph_batches.lock().take(params);
@@ -1655,16 +1658,11 @@ impl DirectWriteState {
     ) -> Result<Option<ColorGlyph>> {
         let glyph_id = params.glyph_id.0 as u16;
         let glyph_ids = [glyph_id];
-        let font_face = &self.fonts[params.font_id.0].font_face;
+        // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with `E_INVALIDARG`.
+        if let Some(Some((bounds, pixels))) = self.paint_graph(params).log_err() {
+            return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
+        }
         self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
-            // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with
-            // `E_INVALIDARG`, so probe and draw `COLR` v1 paint graphs through Direct2D first.
-            if let Some(renderer) = colr_v1::renderer()
-                && let Some((bounds, pixels)) =
-                    renderer.render_glyph(font_face, glyph_run, glyph_id, origin)?
-            {
-                return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
-            }
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1734,6 +1732,37 @@ impl DirectWriteState {
         })
     }
 
+    /// Draws a glyph from its paint graph into straight BGRA pixels, without the transparent rows
+    /// and columns around it. Returns `None` if it has no paint graph or nothing to see.
+    fn paint_graph(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
+        let font_face = &self.fonts[params.font_id.0].font_face;
+        if !has_paint_graphs(font_face) {
+            return Ok(None);
+        }
+        let Some(file) = FontFileKey::for_face(font_face).and_then(|key| key.open()) else {
+            return Ok(None);
+        };
+        // SAFETY: the state owns `font_face`.
+        let index = unsafe { font_face.GetIndex() };
+        let coords = normalized_font_coords(&file, index, font_axis_values(font_face));
+        let em_size = params.font_size.as_f32() * params.scale_factor;
+        let image = render_paint_graph(&file, index, &coords, params.glyph_id, em_size)?;
+        let Some(PaintGraphImage { bounds, mut rgba }) = image else {
+            return Ok(None);
+        };
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let Bounds { origin, size } = bounds;
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        Ok(d2d_color_glyph::trim_transparent_bgra(
+            origin, width, height, rgba,
+        ))
+    }
+
     #[cfg(test)]
     fn has_color_glyph(
         &self,
@@ -1742,9 +1771,7 @@ impl DirectWriteState {
         paint_reader: Option<&IDWritePaintReader>,
     ) -> Result<bool> {
         let glyph_id = params.glyph_id.0 as u16;
-        if let Some(reader) = paint_reader
-            && colr_v1::ColrV1Renderer::reader_has_paint_glyph(reader, glyph_id)
-        {
+        if paint_reader.is_some_and(|reader| tests::has_paint_graph(reader, glyph_id)) {
             return Ok(true);
         }
         let glyph_ids = [glyph_id];
@@ -3625,6 +3652,10 @@ impl FontFileKey {
     }
 
     fn read(&self) -> Option<Vec<u8>> {
+        Some(self.open()?.to_vec())
+    }
+
+    fn open(&self) -> Option<FontFile> {
         // SAFETY: The key was copied from this loader's file with a u32 length.
         let stream = unsafe {
             self.loader
@@ -3641,14 +3672,43 @@ impl FontFileKey {
         // SAFETY: The requested fragment is within the file size and both out
         // pointers are writable.
         unsafe { stream.ReadFileFragment(&mut data, 0, size, &mut context) }.ok()?;
-        // SAFETY: This context belongs to a successful read on this stream.
-        let _fragment = defer(|| unsafe { stream.ReleaseFileFragment(context) });
-        if data.is_null() {
-            return None;
+        let file = FontFile {
+            stream,
+            data: data.cast(),
+            len: size as usize,
+            context,
+        };
+        (!data.is_null()).then_some(file)
+    }
+}
+
+/// The bytes of a font file, released when dropped.
+///
+/// DirectWrite maps system fonts into memory, so only the parts that are read get loaded.
+struct FontFile {
+    stream: IDWriteFontFileStream,
+    data: *const u8,
+    len: usize,
+    context: *mut c_void,
+}
+
+impl Deref for FontFile {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.data.is_null() {
+            return &[];
         }
-        // SAFETY: DirectWrite owns this `size`-byte fragment until `_fragment` is
-        // dropped. Copy it so returned data does not borrow DirectWrite memory.
-        Some(unsafe { slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
+        // SAFETY: DirectWrite keeps the `len` bytes at `data` alive and unchanged until the
+        // fragment is released, which happens on drop.
+        unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for FontFile {
+    fn drop(&mut self) {
+        // SAFETY: `context` belongs to a successful read on this stream and is released only here.
+        unsafe { self.stream.ReleaseFileFragment(self.context) };
     }
 }
 
@@ -3855,13 +3915,12 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-/// The glyphs DirectWrite draws in color: `COLR` version 0 layers, `COLR` version 1 paint graphs
-/// (when supported by Direct2D on this Windows version), OpenType `SVG ` color glyphs (when
-/// `ID2D1DeviceContext4` is available), and color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`,
-/// `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
-fn color_glyph_support() -> ColorGlyphSupport {
-    ColorGlyphSupport {
-        colr: if colr_v1::renderer().is_some() {
+/// The glyphs drawn in color: `COLR` version 0 layers, `COLR` version 1 paint graphs if the face has
+/// TrueType outlines, OpenType `SVG ` color glyphs (when `ID2D1DeviceContext4` is available), and
+/// color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
+fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
+    let support = ColorGlyphSupport {
+        colr: if has_paint_graphs(font_face) {
             ColrSupport::LayersAndPaintGraphs
         } else {
             ColrSupport::Layers
@@ -3872,11 +3931,35 @@ fn color_glyph_support() -> ColorGlyphSupport {
         } else {
             ColorSvgSupport::NotDrawn
         },
-    }
+    };
+    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), support)
 }
 
-fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
-    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), color_glyph_support())
+/// Whether the face has `COLR` version 1 and the outlines that `render_paint_graph` reads.
+fn has_paint_graphs(font_face: &IDWriteFontFace3) -> bool {
+    FontTable::new(font_face, *b"COLR").is_some_and(|colr| colr.starts_with(&[0, 1]))
+        && FontTable::new(font_face, *b"glyf").is_some()
+}
+
+/// Returns the values of the axes of a variable font, or nothing for other fonts.
+fn font_axis_values(font_face: &IDWriteFontFace3) -> Vec<([u8; 4], f32)> {
+    let Ok(font_face) = font_face.cast::<IDWriteFontFace5>() else {
+        return Vec::new();
+    };
+    // SAFETY: the face is live, and `values` has as many places as the face has values.
+    let values = unsafe {
+        if !font_face.HasVariations().as_bool() {
+            return Vec::new();
+        }
+        let count = font_face.GetFontAxisValueCount() as usize;
+        let mut values = vec![DWRITE_FONT_AXIS_VALUE::default(); count];
+        font_face.GetFontAxisValues(&mut values).map(|()| values)
+    };
+    let values = values.log_err().unwrap_or_default();
+    let values = values.into_iter();
+    values
+        .map(|DWRITE_FONT_AXIS_VALUE { axisTag, value }| (axisTag.0.to_le_bytes(), value))
+        .collect()
 }
 
 /// A table of a font face, borrowed from DirectWrite.
@@ -3972,11 +4055,11 @@ mod batch_tests;
 #[cfg(test)]
 mod color_bitmap_tests;
 #[cfg(test)]
-mod colr_v1_tests;
-#[cfg(test)]
 mod emoji_line_tests;
 #[cfg(test)]
 mod font_bounds_tests;
+#[cfg(test)]
+mod paint_graph_tests;
 #[cfg(test)]
 mod parallel_tests;
 #[cfg(test)]
@@ -3986,7 +4069,7 @@ mod svg_glyph_tests;
 mod tests {
     use super::{
         DirectWriteTextSystem, FontTable, get_font_names_from_collection,
-        get_typographic_names_from_collection,
+        get_typographic_names_from_collection, has_paint_graphs,
     };
     use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
     use unicode_segmentation::UnicodeSegmentation as _;
@@ -3999,8 +4082,14 @@ mod tests {
     };
     use itertools::Itertools as _;
     use windows::{
-        Win32::Graphics::DirectWrite::{
-            DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+        Win32::Graphics::{
+            Direct2D::Common::D2D_RECT_F,
+            DirectWrite::{
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
+                DWRITE_PAINT_ELEMENT, DWRITE_PAINT_FEATURE_LEVEL_COLR_V1, DWRITE_PAINT_TYPE_NONE,
+                DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE, IDWriteFontFace3, IDWriteFontFace7,
+                IDWritePaintReader,
+            },
         },
         core::{IUnknown, Interface},
     };
@@ -5244,6 +5333,35 @@ mod tests {
         Ok(())
     }
 
+    fn create_paint_reader(font_face: &IDWriteFontFace3) -> Option<IDWritePaintReader> {
+        let font_face = font_face.cast::<IDWriteFontFace7>().ok()?;
+        // SAFETY: `font_face` is live. DirectWrite refuses a level it doesn't support.
+        unsafe {
+            font_face.CreatePaintReader(
+                DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
+                DWRITE_PAINT_FEATURE_LEVEL_COLR_V1,
+            )
+        }
+        .ok()
+    }
+
+    /// Whether DirectWrite finds a `COLR` version 1 paint graph for the glyph.
+    pub(super) fn has_paint_graph(reader: &IDWritePaintReader, glyph_id: u16) -> bool {
+        let mut root = DWRITE_PAINT_ELEMENT::default();
+        let mut clip_box = D2D_RECT_F::default();
+        // SAFETY: `reader` is valid and all out pointers are initialized writable structs.
+        let result = unsafe {
+            reader.SetCurrentGlyph(
+                u32::from(glyph_id),
+                &mut root,
+                size_of::<DWRITE_PAINT_ELEMENT>() as u32,
+                &mut clip_box,
+                None,
+            )
+        };
+        result.is_ok() && root.paintType != DWRITE_PAINT_TYPE_NONE
+    }
+
     /// Glyphs are shaped as emoji exactly when `color_layers`, which draws them, finds `COLR`
     /// layers for them. Checks every glyph of the system emoji font, whose `COLR` table also
     /// has version 1 paint graphs.
@@ -5259,8 +5377,11 @@ mod tests {
         assert_eq!(font.font_family_h, "Segoe UI Emoji");
         // SAFETY: `font_face` is a valid font face the state owns.
         let glyph_count = unsafe { font.font_face.GetGlyphCount() };
-        let paint_reader = super::colr_v1::renderer()
-            .and_then(|renderer| renderer.create_paint_reader(&font.font_face));
+        let paint_reader = create_paint_reader(&font.font_face);
+        if paint_reader.is_none() && has_paint_graphs(&font.font_face) {
+            // This Windows can't read them, so there is nothing to compare with.
+            return Ok(());
+        }
         let mut mismatches = Vec::new();
         let mut color_glyph_count = 0;
         for glyph_id in (0..u32::from(glyph_count)).map(GlyphId) {

@@ -2212,6 +2212,7 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "tiff",
+ "tiny-skia",
  "tiny-skia-path",
  "unicode-properties",
  "unicode-segmentation",

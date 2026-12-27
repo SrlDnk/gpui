@@ -131,6 +131,7 @@ lyon_path = "1.0.19"
 percent-encoding = "2.3"
 pin-project = "1.1.10"
 spin.workspace = true
+tiny-skia.workspace = true
 tiny-skia-path = "0.12"
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }

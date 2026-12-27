@@ -44,7 +44,7 @@ resvg = { workspace = true, features = ["raster-images"] }
 skrifa.workspace = true
 smallvec.workspace = true
 swash.workspace = true
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+tiny-skia.workspace = true
 unicode-bidi.workspace = true
 unicode-linebreak = "0.1.5"
 unicode-properties = "0.1.3"

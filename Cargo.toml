@@ -158,6 +158,7 @@ taffy = { version = "=0.16.1", default-features = false }
 thiserror = "2.0.12"
 # `image` reads TIFF pictures with it.
 tiff = { version = "0.11.3", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.7"
 unicode-segmentation = "1.10"

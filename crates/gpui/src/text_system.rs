@@ -4,6 +4,7 @@ mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
+mod paint_graph;
 
 pub use font_face_info::*;
 pub use font_fallbacks::*;
@@ -11,6 +12,8 @@ pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+#[doc(hidden)]
+pub use paint_graph::{PaintGraphImage, normalized_font_coords, render_paint_graph};
 
 use refineable::Refineable;
 use schemars::JsonSchema;

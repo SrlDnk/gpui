@@ -24,9 +24,10 @@ use gpui::{
     Bounds, ColorBitmapSupport, ColorGlyphSupport, ColorSvgSupport, ColrSupport, DevicePixels,
     FallbackFontClass, Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId,
     FontMetrics, FontRun, GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph,
-    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
-    has_emoji_presentation, point, px, size, starts_or_requests_emoji, swap_rgba_pa_to_bgra,
+    MissingGlyphSink, PaintGraphImage, Pixels, PlatformTextSystem, RenderGlyphParams,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size,
+    TextRenderingMode, has_emoji_presentation, point, px, render_paint_graph, size,
+    starts_or_requests_emoji, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -47,7 +48,11 @@ use std::{
     },
 };
 use swash::{
-    scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
+    scale::{
+        Render, ScaleContext, Source, StrikeWith,
+        image::{Content, Image},
+        outline::Outline,
+    },
     zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Transform, Vector},
 };
 use unicode_script::{Script, UnicodeScript as _};
@@ -56,7 +61,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     color_bitmap::{ColorBitmapOutcome, ColorBitmaps},
     hinted_outlines::{HintedOutlines, OutlineKey},
-    paint_graph, svg_glyph,
+    svg_glyph,
     svg_glyph::MAX_BITMAP_GLYPH_DIM,
 };
 use simple_line::SimpleWords;
@@ -338,16 +343,28 @@ impl Rasterizer {
         }
 
         // Emoji lie on whole pixels, so there is no subpixel offset.
-        let image = paint_graph::render(
+        let image = render_paint_graph(
             raster_font.font.data(),
             raster_font.font.as_peniko().index,
             &raster_font.coords,
-            glyph_id,
+            GlyphId(glyph_id.into()),
             pixel_size,
         );
         // A glyph that can't be drawn gets its plain outline below.
-        if let Some(Some(image)) = image.log_err() {
-            self.scratch_image = image;
+        if let Some(Some(PaintGraphImage { bounds, rgba })) = image.log_err() {
+            self.scratch_image = Image {
+                // The pixels have straight alpha, like those of a bitmap. Swash's color outlines
+                // don't.
+                source: Source::ColorBitmap(StrikeWith::BestFit),
+                content: Content::Color,
+                placement: Placement {
+                    left: bounds.origin.x.0,
+                    top: bounds.origin.y.0.saturating_neg(),
+                    width: bounds.size.width.0 as u32,
+                    height: bounds.size.height.0 as u32,
+                },
+                data: rgba,
+            };
             return Ok(true);
         }
         if let Some(image) = svg_glyph::render(
@@ -3730,7 +3747,7 @@ fn face_info_into_properties(
 }
 
 /// The glyphs of a face drawn in color: swash draws `COLR` version 0 layers and bitmaps,
-/// `paint_graph` draws `COLR` version 1 paint graphs if the face has TrueType outlines, and
+/// `render_paint_graph` draws `COLR` version 1 paint graphs if the face has TrueType outlines, and
 /// `svg_glyph` draws OpenType `SVG ` color glyphs.
 fn color_glyph_support(data: &[u8], face_index: u32) -> ColorGlyphSupport {
     let face = FontRef::from_index(data, face_index);

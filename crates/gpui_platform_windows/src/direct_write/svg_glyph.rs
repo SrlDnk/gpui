@@ -22,8 +22,7 @@ use crate::wic;
 /// Renders OpenType `SVG ` color glyphs through Direct2D's `ID2D1DeviceContext4` on a software
 /// WIC bitmap render target.
 ///
-/// Probed separately from `ID2D1DeviceContext7` so Windows 10 (1703+) still renders `SVG ` color
-/// glyphs even when `COLR` v1 is unavailable.
+/// Windows has it since Windows 10 1703.
 pub(super) struct SvgGlyphRenderer {
     factory: ID2D1Factory,
 }

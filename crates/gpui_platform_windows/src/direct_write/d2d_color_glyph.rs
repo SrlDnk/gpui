@@ -22,7 +22,7 @@ use windows::{
     },
     core::Interface,
 };
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Matrix3x2;
 
 use super::{
     MAX_BITMAP_GLYPH_BYTES, MAX_BITMAP_GLYPH_DIM, MAX_BITMAP_GLYPH_ORIGIN,
@@ -151,7 +151,7 @@ pub(super) fn render_to_tight_bgra<C: Interface>(
 
         let frame = wic::copy_pbgra_frame(&bitmap.cast()?, width, height, MAX_BITMAP_GLYPH_BYTES)?;
         let Some((tight_bounds, mut pixels)) =
-            trim_transparent_pbgra(target.origin, width, height, frame.pbgra)
+            trim_transparent_bgra(target.origin, width, height, frame.pbgra)
         else {
             return Ok(None);
         };
@@ -160,7 +160,7 @@ pub(super) fn render_to_tight_bgra<C: Interface>(
     }
 }
 
-pub(super) fn is_non_empty_rect(rect: D2D_RECT_F) -> bool {
+fn is_non_empty_rect(rect: D2D_RECT_F) -> bool {
     rect.left.is_finite()
         && rect.top.is_finite()
         && rect.right.is_finite()
@@ -243,42 +243,18 @@ pub(super) fn pixel_bounds_from_rect(rect: D2D_RECT_F) -> Option<Bounds<DevicePi
     ))
 }
 
-/// Converts an em-space DirectWrite / Direct2D rectangle into an integer pixel target expanded by
-/// 1 pixel for anti-aliased edges, rejecting empty, non-finite, oversized, or overflowing bounds.
-pub(super) fn paint_bounds_from_rect(
-    rect: D2D_RECT_F,
-    em_size: f32,
-    baseline_origin: Vector2,
-) -> Option<Bounds<DevicePixels>> {
-    if !is_non_empty_rect(rect)
-        || !em_size.is_finite()
-        || em_size <= 0.0
-        || !baseline_origin.X.is_finite()
-        || !baseline_origin.Y.is_finite()
-    {
-        return None;
-    }
-    pixel_bounds_from_rect(D2D_RECT_F {
-        left: rect.left * em_size + baseline_origin.X,
-        top: rect.top * em_size + baseline_origin.Y,
-        right: rect.right * em_size + baseline_origin.X,
-        bottom: rect.bottom * em_size + baseline_origin.Y,
-    })
-}
-
-/// Trims fully transparent (`alpha == 0`) outer border rows and columns from a premultiplied BGRA
-/// bitmap, returning updated tight bounds and pixels.
-pub(super) fn trim_transparent_pbgra(
+/// Trims fully transparent (`alpha == 0`) outer border rows and columns from a BGRA bitmap, returning updated tight bounds and pixels.
+pub(super) fn trim_transparent_bgra(
     origin: Point<DevicePixels>,
     width: u32,
     height: u32,
-    pbgra: Vec<u8>,
+    bgra: Vec<u8>,
 ) -> Option<(Bounds<DevicePixels>, Vec<u8>)> {
     let width_usize = usize::try_from(width).ok()?;
     let height_usize = usize::try_from(height).ok()?;
     let stride = width_usize.checked_mul(4)?;
     let required = stride.checked_mul(height_usize)?;
-    if width_usize == 0 || height_usize == 0 || pbgra.len() < required {
+    if width_usize == 0 || height_usize == 0 || bgra.len() < required {
         return None;
     }
 
@@ -288,7 +264,7 @@ pub(super) fn trim_transparent_pbgra(
     let mut max_y = 0usize;
     let mut found = false;
 
-    for (y, row) in pbgra[..required].chunks_exact(stride).enumerate() {
+    for (y, row) in bgra[..required].chunks_exact(stride).enumerate() {
         let (pixels, _) = row.as_chunks::<4>();
         for (x, pixel) in pixels.iter().enumerate() {
             if pixel[3] != 0 {
@@ -318,7 +294,7 @@ pub(super) fn trim_transparent_pbgra(
         size(DevicePixels(new_w), DevicePixels(new_h)),
     );
     if trim_w == width_usize && trim_h == height_usize {
-        return Some((trimmed_bounds, pbgra));
+        return Some((trimmed_bounds, bgra));
     }
 
     let dst_stride = trim_w.checked_mul(4)?;
@@ -329,7 +305,7 @@ pub(super) fn trim_transparent_pbgra(
         let row_start = y.checked_mul(stride)?;
         let start = row_start.checked_add(src_x)?;
         let end = start.checked_add(dst_stride)?;
-        trimmed.extend_from_slice(&pbgra[start..end]);
+        trimmed.extend_from_slice(&bgra[start..end]);
     }
     Some((trimmed_bounds, trimmed))
 }

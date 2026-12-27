@@ -227,7 +227,7 @@ fn colr_v0_font_still_renders_in_color() -> Result<()> {
 }
 
 #[test]
-fn colr_v1_only_glyphs_match_runtime_support() -> Result<()> {
+fn colr_v1_only_glyphs_are_color_glyphs() -> Result<()> {
     let fonts = DirectWriteTextSystem::new()?;
     fonts.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
     let v1_id = fonts.font_id(&Font {
@@ -237,13 +237,10 @@ fn colr_v1_only_glyphs_match_runtime_support() -> Result<()> {
     let a_id = fonts
         .glyph_for_char(v1_id, 'A')
         .context("missing 'A' in GpuiTestColorV1")?;
-    let expected = super::colr_v1::renderer().is_some();
-    assert_eq!(
+    assert!(
         fonts.state.read().fonts[v1_id.0]
             .face_info
-            .is_color_glyph(a_id),
-        expected,
-        "COLRv1-only glyph classification must match runtime Direct2D COLRv1 support"
+            .is_color_glyph(a_id)
     );
     Ok(())
 }

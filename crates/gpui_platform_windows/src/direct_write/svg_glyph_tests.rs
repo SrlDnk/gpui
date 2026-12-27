@@ -12,7 +12,6 @@ use windows::Win32::Graphics::{
         IDWriteFontFace4,
     },
 };
-use windows_numerics::Vector2;
 
 use super::{
     DirectWriteTextSystem, GlyphAnalysis, GlyphImageData, MAX_BITMAP_GLYPH_DIM,
@@ -715,7 +714,4 @@ fn svg_bounds_guard_overflow_and_invalid_inputs() {
             "expected None for {rect:?}"
         );
     }
-    assert!(
-        super::d2d_color_glyph::paint_bounds_from_rect(valid, f32::NAN, Vector2::zero()).is_none()
-    );
 }

@@ -1,8 +1,9 @@
-//! Draws `COLR` version 1 glyphs, such as the emoji Fedora installs.
+//! Draws `COLR` version 1 glyphs, such as the emoji that Fedora and Windows 11 install.
 //!
 //! Such a glyph is a graph of outlines, gradients, transforms, clips and blend modes. Swash draws
-//! every other kind of glyph, but not this one: <https://github.com/dfrg/swash/issues/21>. Once it
-//! does, it can replace this module.
+//! every other kind of glyph, but not this one: <https://github.com/dfrg/swash/issues/21>.
+//! Direct2D draws it, but takes several milliseconds for each new size, and some graphs end the
+//! program.
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_util::ResultExt as _;
@@ -14,20 +15,18 @@ use skrifa::{
     },
     instance::{LocationRef, NormalizedCoord, Size},
     outline::{DrawSettings, OutlineGlyphCollection, OutlineGlyphFormat, OutlinePen},
-    raw::types::{BoundingBox, Point as FontPoint},
-};
-use swash::{
-    scale::{
-        Source, StrikeWith,
-        image::{Content, Image},
-    },
-    zeno::Placement,
+    raw::types::{BoundingBox, Point as FontPoint, Tag},
 };
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Path,
     PathBuilder, Pattern, Pixmap, Point, RadialGradient, Rect, Shader, SpreadMode, SweepGradient,
     Transform,
 };
+
+use crate::{Bounds, DevicePixels, GlyphId as GpuiGlyphId, bounds, point, size};
+
+/// The most pixels a side of an image may have.
+const MAX_SIDE: u32 = 4096;
 
 /// The most pixels an image and the layers above it may have together, at 4 bytes per pixel.
 const MAX_LAYER_PIXELS: u64 = 1 << 24;
@@ -42,22 +41,51 @@ const WORK_PER_SEGMENT: u64 = 1 << 6;
 /// The work of a segment in a row of pixels, which tiny-skia scans four times.
 const WORK_PER_CROSSING: u64 = 1 << 7;
 
-/// Draws a glyph from its paint graph, or returns `None` if it has none. The image is empty if
-/// there is nothing to see.
-pub(crate) fn render(
+/// A glyph drawn from its paint graph.
+#[derive(Default)]
+pub struct PaintGraphImage {
+    /// The place of the image, from the origin of the glyph on the baseline.
+    pub bounds: Bounds<DevicePixels>,
+    /// The pixels in RGBA with straight alpha.
+    pub rgba: Vec<u8>,
+}
+
+/// Returns the normalized coordinates of a variable font for the values of its axes.
+pub fn normalized_font_coords(
     font_data: &[u8],
     face_index: u32,
-    coords: &[swash::NormalizedCoord],
-    glyph_id: u16,
+    axis_values: impl IntoIterator<Item = ([u8; 4], f32)>,
+) -> Vec<i16> {
+    let Some(font) = FontRef::from_index(font_data, face_index).log_err() else {
+        return Vec::new();
+    };
+    let axis_values = axis_values
+        .into_iter()
+        .map(|(tag, value)| (Tag::new(&tag), value));
+    let location = font.axes().location(axis_values);
+    location
+        .coords()
+        .iter()
+        .map(|coord| coord.to_bits())
+        .collect()
+}
+
+/// Draws a glyph from its paint graph, or returns `None` if it has none. The image is empty if
+/// there is nothing to see.
+pub fn render_paint_graph(
+    font_data: &[u8],
+    face_index: u32,
+    coords: &[i16],
+    glyph_id: GpuiGlyphId,
     pixels_per_em: f32,
-) -> Result<Option<Image>> {
+) -> Result<Option<PaintGraphImage>> {
     if !pixels_per_em.is_finite() || pixels_per_em <= 0. {
         return Ok(None);
     }
     let font = FontRef::from_index(font_data, face_index)?;
     let Some(glyph) = font
         .color_glyphs()
-        .get_with_format(GlyphId::new(glyph_id.into()), ColorGlyphFormat::ColrV1)
+        .get_with_format(GlyphId::new(glyph_id.0), ColorGlyphFormat::ColrV1)
     else {
         return Ok(None);
     };
@@ -107,13 +135,9 @@ pub(crate) fn render(
         }
     };
     let Some(bounds) = bounds else {
-        return Ok(Some(Image::new()));
+        return Ok(Some(PaintGraphImage::default()));
     };
     let bounds = bounds.round_out().context("color glyph is too large")?;
-    let top = bounds
-        .y()
-        .checked_neg()
-        .context("color glyph is too large")?;
     let width_i32 = i32::try_from(bounds.width())
         .ok()
         .context("color glyph is too large")?;
@@ -130,9 +154,7 @@ pub(crate) fn render(
         .context("color glyph is too large")?;
     let pixels = u64::from(bounds.width()) * u64::from(bounds.height());
     ensure!(
-        bounds.width() <= crate::svg_glyph::MAX_BITMAP_GLYPH_DIM
-            && bounds.height() <= crate::svg_glyph::MAX_BITMAP_GLYPH_DIM
-            && pixels <= MAX_LAYER_PIXELS,
+        bounds.width() <= MAX_SIDE && bounds.height() <= MAX_SIDE && pixels <= MAX_LAYER_PIXELS,
         "color glyph is too large"
     );
     painter.max_layers = MAX_LAYER_PIXELS / pixels - 1;
@@ -140,17 +162,12 @@ pub(crate) fn render(
     painter.transforms = vec![to_pixels.post_translate(-(bounds.x() as f32), -(bounds.y() as f32))];
     painter.follow(&glyph)?;
     let image = painter.image.context("no image for a color glyph")?;
-    Ok(Some(Image {
-        // The pixels have straight alpha, like those of a bitmap. Swash's color outlines don't.
-        source: Source::ColorBitmap(StrikeWith::BestFit),
-        content: Content::Color,
-        placement: Placement {
-            left: bounds.x(),
-            top,
-            width: bounds.width(),
-            height: bounds.height(),
-        },
-        data: image.take_demultiplied(),
+    Ok(Some(PaintGraphImage {
+        bounds: self::bounds(
+            point(DevicePixels(bounds.x()), DevicePixels(bounds.y())),
+            size(DevicePixels(width_i32), DevicePixels(height_i32)),
+        ),
+        rgba: image.take_demultiplied(),
     }))
 }
 
@@ -529,13 +546,13 @@ fn blend_mode(composite_mode: CompositeMode) -> BlendMode {
 mod tests {
     use super::*;
 
-    const FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf");
+    const FONT: &[u8] = include_bytes!("../../test_fonts/GpuiTestColorV1.ttf");
 
-    fn render_character(character: char, pixels_per_em: f32) -> Result<Image> {
+    fn render_character(character: char, pixels_per_em: f32) -> Result<PaintGraphImage> {
         let charmap = FontRef::new(FONT)?.charmap();
         let glyph_id = charmap.map(character).context("no such character")?;
-        let glyph_id = u16::try_from(glyph_id.to_u32())?;
-        let image = render(FONT, 0, &[], glyph_id, pixels_per_em)?;
+        let glyph_id = GpuiGlyphId(glyph_id.to_u32());
+        let image = render_paint_graph(FONT, 0, &[], glyph_id, pixels_per_em)?;
         image.context("nothing is drawn")
     }
 
@@ -546,8 +563,8 @@ mod tests {
     fn assert_drawn(character: char, left: i32, top: i32, expected: &[&str]) {
         let image = render_character(character, 10.).unwrap();
         let rows = image
-            .data
-            .chunks_exact(4 * image.placement.width as usize)
+            .rgba
+            .chunks_exact(4 * image.bounds.size.width.0 as usize)
             .map(|row| {
                 let pixels = row.chunks_exact(4).map(|pixel| match pixel {
                     [.., 0] => '.',
@@ -561,7 +578,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(rows, expected);
-        assert_eq!((image.placement.left, image.placement.top), (left, top));
+        let origin = image.bounds.origin;
+        assert_eq!((origin.x.0, -origin.y.0), (left, top));
     }
 
     #[test]
@@ -632,7 +650,7 @@ mod tests {
     #[test]
     fn graph_without_an_outline_is_empty() {
         let image = render_character('E', 10.).unwrap();
-        assert!(image.data.is_empty());
+        assert!(image.rgba.is_empty());
     }
 
     #[test]
@@ -659,10 +677,12 @@ mod tests {
     #[test]
     fn invalid_sizes_and_zero_units_per_em_are_not_drawn() {
         let charmap = FontRef::new(FONT).unwrap().charmap();
-        let glyph_id = u16::try_from(charmap.map('L').unwrap().to_u32()).unwrap();
+        let glyph_id = GpuiGlyphId(charmap.map('L').unwrap().to_u32());
         for size in [0., -10., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(
-                render(FONT, 0, &[], glyph_id, size).unwrap().is_none(),
+                render_paint_graph(FONT, 0, &[], glyph_id, size)
+                    .unwrap()
+                    .is_none(),
                 "expected None for pixels_per_em={size}"
             );
         }
@@ -677,13 +697,30 @@ mod tests {
             .unwrap();
         let head_off = head.offset.get() as usize;
         zero_upem[head_off + 18..head_off + 20].copy_from_slice(&0u16.to_be_bytes());
-        assert!(render(&zero_upem, 0, &[], glyph_id, 10.).unwrap().is_none());
+        assert!(
+            render_paint_graph(&zero_upem, 0, &[], glyph_id, 10.)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn axis_values_are_normalized() {
+        // The weight goes from 100 to 900 and is 400 by default.
+        let variable = include_bytes!("../../test_fonts/GpuiTestWeightAxis.ttf");
+        let coords = |weight| normalized_font_coords(variable, 0, [(*b"wght", weight)]);
+        assert_eq!(coords(400.), [0]);
+        assert_eq!(coords(900.), [1 << 14]);
+        assert_eq!(coords(100.), [-1 << 14]);
+        assert_eq!(normalized_font_coords(variable, 0, []), [0]);
+        assert!(normalized_font_coords(FONT, 0, [(*b"wght", 900.)]).is_empty());
+        assert!(normalized_font_coords(b"no font", 0, []).is_empty());
     }
 
     #[test]
     fn single_axis_over_max_bitmap_dim_is_refused() {
         // 'L' is 4x3 pixels at 10 ppem (400x300 font units), so at 10_250 ppem it is 4100x3075:
-        // fewer than `MAX_LAYER_PIXELS` (12.6M <= 16.7M) yet wider than `MAX_BITMAP_GLYPH_DIM`.
+        // fewer than `MAX_LAYER_PIXELS` (12.6M <= 16.7M) yet wider than `MAX_SIDE`.
         let error = render_character('L', 10_250.).err().unwrap();
         assert_eq!(error.to_string(), "color glyph is too large");
     }
